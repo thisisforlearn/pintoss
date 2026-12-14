@@ -48,12 +48,15 @@ def build_commands(
     build_dir: str | Path = "llama.cpp/build",
     jobs: int = 4,
     cuda: bool = True,
+    project_include: str | None = None,
 ) -> list[str]:
     # -S is mandatory: without it cmake configures the CWD (the pintoss repo
     # root, which has no CMakeLists.txt), not the llama.cpp clone. No -G
     # Ninja: the default generator is always present; -j goes to the build.
     cmd = ["cmake", "-S", str(source_dir), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"]
     cmd.append("-DGGML_CUDA=ON" if cuda else "-DGGML_CUDA=OFF")
+    if cuda and project_include:
+        cmd.append(f"-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES={project_include}")
     return cmd
 
 

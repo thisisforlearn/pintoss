@@ -83,9 +83,53 @@ def get_hf_token(env: dict | None = None) -> str | None:
 
 
 def default_runner(argv: list[str]) -> tuple[int, str]:
-    proc = subprocess.run(argv, capture_output=True, text=True)
-    out = (proc.stdout or "") + (proc.stderr or "")
-    return proc.returncode, out
+    """Run a subprocess with LIVE output streaming (imatrix/perplexity on CPU
+    can run 30+ minutes — buffered capture looks exactly like a hang).
+    Returns (rc, tail) where tail is the last ~200k chars for error reports."""
+    from collections import deque
+
+    tail: deque[str] = deque(maxlen=2000)
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+        tail.append(line)
+    rc = proc.wait()
+    return rc, "".join(tail)
+
+
+def cuda_driver_stub_include(workdir: Path) -> str | None:
+    """Workaround for Kaggle CUDA 13 + llama.cpp master: ggml-cuda links
+    CUDA::cuda_driver, a target FindCUDAToolkit may not create when the
+    driver stub is absent. If a libcuda exists on the system, generate a
+    CMake project-include file defining the imported target explicitly.
+    Returns the include file path, or None when no driver library is found
+    (configure then falls back to CPU as before)."""
+    import ctypes.util
+
+    candidates = [
+        ctypes.util.find_library("cuda"),
+        "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+        "/usr/lib64/libcuda.so.1",
+        "/usr/local/cuda/lib64/stubs/libcuda.so",
+    ]
+    lib = next((c for c in candidates if c and Path(c).exists()), None)
+    if lib is None:
+        # find_library may return a bare soname resolvable only by the loader;
+        # CMake can link it by soname via IMPORTED_LOCATION if the file exists
+        # under standard paths — otherwise give up cleanly.
+        return None
+    inc = workdir / "cuda-driver-stub.cmake"
+    inc.parent.mkdir(parents=True, exist_ok=True)
+    inc.write_text(
+        f"""if(NOT TARGET CUDA::cuda_driver)
+  add_library(CUDA::cuda_driver SHARED IMPORTED GLOBAL)
+  set_target_properties(CUDA::cuda_driver PROPERTIES IMPORTED_LOCATION "{lib}")
+endif()
+""",
+        encoding="utf-8",
+    )
+    return str(inc)
 
 
 def run_checked(runner, argv: list[str], *, label: str) -> str:
@@ -457,6 +501,7 @@ def run_pipeline(
             _ensure_llama_clone(runner, cfg, llama_dir)
             cuda_ok = True
             try:
+                stub_inc = cuda_driver_stub_include(workdir)
                 run_checked(
                     runner,
                     llama_cpp.build_commands(
@@ -464,6 +509,7 @@ def run_pipeline(
                         build_dir=str(build_dir),
                         jobs=cfg.n_threads,
                         cuda=True,
+                        project_include=stub_inc,
                     ),
                     label="cmake configure",
                 )
@@ -517,7 +563,11 @@ def run_pipeline(
         _build_detail = (
             state.stage("build_llama_cpp").detail if state.is_done("build_llama_cpp") else ""
         )
-        _gpu_count = 1 if "cuda=OFF" in _build_detail else detect_gpu_count(runner, cfg)
+        cpu_fallback = "cuda=OFF" in _build_detail
+        # On CPU, cap imatrix at 64 chunks (~128k tokens at ctx 2048): the full
+        # WikiText file is ~600k tokens = 30-60+ min on 4 CPU cores.
+        imatrix_chunks = 64 if cpu_fallback else None
+        _gpu_count = 1 if cpu_fallback else detect_gpu_count(runner, cfg)
         tensor_split = llama_cpp.tensor_split_for(_gpu_count)
         if tensor_split:
             print(
@@ -555,6 +605,7 @@ def run_pipeline(
                     ctx=cfg.imatrix_ctx,
                     parse_special=True,
                     save_frequency=64,
+                    chunks=imatrix_chunks,
                     tensor_split=tensor_split,
                 ),
                 label="imatrix harmony",
@@ -572,6 +623,7 @@ def run_pipeline(
                         ctx=cfg.imatrix_ctx,
                         parse_special=False,
                         save_frequency=64,
+                        chunks=imatrix_chunks,
                         tensor_split=tensor_split,
                     ),
                     label="imatrix raw",

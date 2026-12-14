@@ -106,6 +106,28 @@ def test_llama_commands_shape():
     assert "-DGGML_CUDA=OFF" in off
 
 
+def test_cuda_stub_and_streaming_runner(tmp_path):
+    import sys
+
+    from pintoss.kaggle_run import cuda_driver_stub_include, default_runner
+
+    # on a machine without libcuda the helper must cleanly return None
+    result = cuda_driver_stub_include(tmp_path)
+    assert result is None or result.endswith("cuda-driver-stub.cmake")
+    # project-include flag only when requested
+    cmd = llama_cpp.build_commands(
+        source_dir="llama.cpp", build_dir="b", cuda=True, project_include="/tmp/stub.cmake"
+    )
+    assert "-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=/tmp/stub.cmake" in cmd
+    cmd_off = llama_cpp.build_commands(
+        source_dir="llama.cpp", build_dir="b", cuda=False, project_include="/x"
+    )
+    assert not any("PROJECT_TOP_LEVEL" in c for c in cmd_off)
+    # streaming runner returns combined tail output
+    rc, out = default_runner([sys.executable, "-c", "print('hello-streams')"])
+    assert rc == 0 and "hello-streams" in out
+
+
 def test_kaggle_plan_and_no_token_leak(tmp_path):
     cfg = PintossConfig()
     stages = plan_stages(cfg)
