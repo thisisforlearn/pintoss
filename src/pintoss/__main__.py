@@ -164,7 +164,12 @@ def _cmd_export_pint(args) -> int:
     from pintoss.pint_export import export_pint
 
     manifest = export_pint(
-        args.source_dir, args.out_path, embed_mode=args.embed_mode, attn_mode=args.attn_mode
+        args.source_dir,
+        args.out_path,
+        embed_mode=args.embed_mode,
+        attn_mode=args.attn_mode,
+        qat_importance_path=args.qat_importance,
+        qat_iters=args.qat_iters,
     )
     print(
         f"wrote {args.out_path}: {Path(args.out_path).stat().st_size} bytes, "
@@ -246,6 +251,10 @@ def main(argv: list[str] | None = None) -> int:
     p_exp.add_argument("out_path")
     p_exp.add_argument("--embed-mode", default="q8", choices=["q8", "pq32"])
     p_exp.add_argument("--attn-mode", default="pq16", choices=["pq16", "q8"])
+    p_exp.add_argument(
+        "--qat-importance", default=None, help=".npz of per-tensor activation importance (HF names)"
+    )
+    p_exp.add_argument("--qat-iters", type=int, default=8)
     p_loc = sub.add_parser("local-commands", help="llama.cpp commands for this laptop")
     p_loc.add_argument("model")
     p_loc.add_argument("--binary", default=r"tools\llama.cpp\llama-cli.exe")

@@ -47,6 +47,7 @@ def run_subbit_track(
     state: CheckpointState,
     uploader,
     source_dir: str | Path | None = None,
+    qat_importance: dict | None = None,
 ) -> dict:
     src = Path(source_dir or cfg.subbit_source_dir or "")
     manifest_path = workdir / "subbit-manifest.json"
@@ -123,7 +124,13 @@ def run_subbit_track(
             }
             continue
         sub_dim_used = sub_dim
-        q = quantize_tensor(array, sub_dim=sub_dim_used)
+        _imp = qat_importance.get(key) if qat_importance else None
+        if _imp is not None:
+            from pintoss.qat import quantize_tensor_qat
+
+            q = quantize_tensor_qat(array, sub_dim_used, _imp, n_iter=cfg.qat_iters)
+        else:
+            q = quantize_tensor(array, sub_dim=sub_dim_used)
         from pintoss.subbit import dequantize_tensor, save_quantized
 
         # stats must describe the SAVED artifact: rowscale persists as fp16

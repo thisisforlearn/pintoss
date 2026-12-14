@@ -116,6 +116,85 @@ def _assign(vectors: np.ndarray, centroids: np.ndarray) -> np.ndarray:
     return labels
 
 
+def validate_importance(weights: np.ndarray, expected_len: int) -> np.ndarray:
+    """Validate/normalize per-input-channel importance (activation-aware PQ).
+
+    Returns float64 weights with mean 1. Rejects wrong shape, non-finite,
+    negative, or all-zero inputs loudly (silent fallback would fake QAT).
+    """
+    w = np.asarray(weights, dtype=np.float64)
+    if w.ndim != 1 or w.shape[0] != expected_len:
+        raise ValueError(f"importance must be 1-D of length {expected_len}, got shape {w.shape}")
+    if not np.isfinite(w).all():
+        raise ValueError("importance contains NaN/Inf")
+    if (w < 0).any():
+        raise ValueError("importance must be >= 0")
+    if w.sum() <= 0:
+        raise ValueError("importance must not be all-zero")
+    return w / w.mean()
+
+
+def _weighted_distances(
+    chunk: np.ndarray, weights: np.ndarray, centroids: np.ndarray
+) -> np.ndarray:
+    xw = chunk * weights
+    return (xw * chunk).sum(axis=1)[:, None] + weights @ (centroids**2).T - 2.0 * xw @ centroids.T
+
+
+def _kmeans_weighted(
+    vectors: np.ndarray,
+    weights: np.ndarray,
+    n_codebook: int,
+    *,
+    n_iter: int = 8,
+    seed: int = 0,
+) -> np.ndarray:
+    """Lloyd's k-means under per-coordinate weights (diagonal-Hessian metric)."""
+    rng = np.random.default_rng(seed)
+    n = len(vectors)
+    k = min(n_codebook, n)
+    if k == 0:
+        raise ValueError("no vectors to cluster")
+    idx = np.linspace(0, n - 1, num=k).astype(int)
+    centroids = vectors[idx].astype(np.float64).copy()
+    v64 = vectors.astype(np.float64)
+    w64 = weights.astype(np.float64)
+    for _ in range(n_iter):
+        labels = np.empty(n, dtype=np.int32)
+        for start in range(0, n, 32768):
+            labels[start : start + 32768] = np.argmin(
+                _weighted_distances(
+                    v64[start : start + 32768], w64[start : start + 32768], centroids
+                ),
+                axis=1,
+            )
+        num = np.zeros_like(centroids)
+        den = np.zeros_like(centroids)
+        np.add.at(num, labels, v64 * w64)
+        np.add.at(den, labels, w64)
+        new = centroids.copy()
+        ok = den > 0
+        new[ok] = num[ok] / den[ok]
+        for j in range(k):
+            if not ok[j].any():
+                new[j] = v64[int(rng.integers(0, n))]
+        if np.allclose(new, centroids):
+            centroids = new
+            break
+        centroids = new
+    return centroids
+
+
+def _assign_weighted(vectors: np.ndarray, weights: np.ndarray, centroids: np.ndarray) -> np.ndarray:
+    labels = np.empty(len(vectors), dtype=np.uint8 if len(centroids) <= 256 else np.uint16)
+    v64 = vectors.astype(np.float64)
+    w64 = weights.astype(np.float64)
+    for start in range(0, len(vectors), 32768):
+        d = _weighted_distances(v64[start : start + 32768], w64[start : start + 32768], centroids)
+        labels[start : start + 32768] = np.argmin(d, axis=1).astype(labels.dtype)
+    return labels
+
+
 def quantize_matrix(
     matrix: np.ndarray,
     sub_dim: int = 16,
@@ -124,6 +203,7 @@ def quantize_matrix(
     n_iter: int = 8,
     train_sample: int = 8192,
     seed: int = 0,
+    input_importance: np.ndarray | None = None,
 ) -> QuantizedTensor:
     """Quantize a 2-D matrix W[out, in]; in must be divisible by sub_dim."""
     if matrix.ndim != 2:
@@ -136,13 +216,26 @@ def quantize_matrix(
     normalized = w / rowscale[:, None]
     subvectors = normalized.reshape(out_f, in_f // sub_dim, sub_dim).reshape(-1, sub_dim)
 
-    if len(subvectors) > train_sample:
-        stride = int(np.ceil(len(subvectors) / train_sample))
-        training = subvectors[::stride][:train_sample]
+    n_sub = in_f // sub_dim
+    if input_importance is None:
+        if len(subvectors) > train_sample:
+            stride = int(np.ceil(len(subvectors) / train_sample))
+            training = subvectors[::stride][:train_sample]
+        else:
+            training = subvectors
+        centroids = _kmeans(training, n_codebook, n_iter=n_iter, seed=seed)
+        codes = _assign(subvectors, centroids).reshape(out_f, n_sub)
     else:
-        training = subvectors
-    centroids = _kmeans(training, n_codebook, n_iter=n_iter, seed=seed)
-    codes = _assign(subvectors, centroids).reshape(out_f, in_f // sub_dim)
+        imp = validate_importance(input_importance, in_f)
+        seg_weights = np.tile(imp.reshape(n_sub, sub_dim), (out_f, 1)).astype(np.float64)
+        if len(subvectors) > train_sample:
+            stride = int(np.ceil(len(subvectors) / train_sample))
+            training = subvectors[::stride][:train_sample]
+            train_w = seg_weights[::stride][:train_sample]
+        else:
+            training, train_w = subvectors, seg_weights
+        centroids = _kmeans_weighted(training, train_w, n_codebook, n_iter=n_iter, seed=seed)
+        codes = _assign_weighted(subvectors, seg_weights, centroids).reshape(out_f, n_sub)
     return QuantizedTensor(
         codes=codes,
         codebook=centroids.astype(np.float16),

@@ -60,8 +60,25 @@ class TensorOut:
         return (len(self.data) + len(self.aux) + len(self.scale)) * 8.0 / n if n else 0.0
 
 
-def _pq_tensor(name, matrix: np.ndarray, sub_dim: int) -> TensorOut:
-    q = quantize_tensor(matrix.astype(np.float32), sub_dim=sub_dim)
+def _pq_tensor(
+    name,
+    matrix: np.ndarray,
+    sub_dim: int,
+    input_importance: np.ndarray | None = None,
+    qat_iters: int = 8,
+) -> TensorOut:
+    if input_importance is not None:
+        from pintoss.qat import quantize_tensor_qat
+
+        q = quantize_tensor_qat(
+            matrix.astype(np.float32),
+            sub_dim,
+            input_importance,
+            refine_scales=True,
+            n_iter=qat_iters,
+        )
+    else:
+        q = quantize_tensor(matrix.astype(np.float32), sub_dim=sub_dim)
     # stats must describe the saved artifact: rowscale persists as fp16
     q.rowscale = q.rowscale.astype(np.float16).astype(np.float32)
     stats = reconstruction_stats(matrix, dequantize_tensor(q))
@@ -339,6 +356,8 @@ def convert_tensors(
     embed_mode: str = "q8",
     attn_mode: str = "pq16",
     config: dict | None = None,
+    qat_importance: dict[str, np.ndarray] | None = None,
+    qat_iters: int = 8,
 ) -> list[TensorOut]:
     if config is None:
         raise ValueError("convert_tensors requires config (shape validation is not optional)")
@@ -347,6 +366,16 @@ def convert_tensors(
         raise ValueError(f"embed_mode must be q8|pq32, got {embed_mode!r}")
     if attn_mode not in ("pq16", "q8"):
         raise ValueError(f"attn_mode must be pq16|q8, got {attn_mode!r}")
+
+    def imp_for(hf_name: str) -> np.ndarray | None:
+        if qat_importance is None:
+            return None
+        if hf_name not in qat_importance:
+            raise ValueError(
+                f"QAT importance missing for PQ tensor {hf_name} (loud failure, no silent plain quantize)"
+            )
+        return qat_importance[hf_name]
+
     out: list[TensorOut] = []
     handled: set[str] = set()
 
@@ -356,15 +385,19 @@ def convert_tensors(
             raise KeyError(f"missing required tensor {hf_name}")
         return tensors[hf_name]
 
-    def embed_like(hf_name, pint_name):
+    def embed_like(hf_name, pint_name, *, use_qat: bool = False):
         m = take(hf_name)
         if embed_mode == "q8":
             out.append(_q8_tensor(pint_name, m))
+        elif use_qat:
+            out.append(
+                _pq_tensor(pint_name, m, 32, input_importance=imp_for(hf_name), qat_iters=qat_iters)
+            )
         else:
             out.append(_pq_tensor(pint_name, m, 32))
 
     embed_like("model.embed_tokens.weight", "embed_tokens")
-    embed_like("lm_head.weight", "lm_head")
+    embed_like("lm_head.weight", "lm_head", use_qat=True)
     out.append(_f32_tensor("norm.weight", take("model.norm.weight")))
 
     layer_ids = sorted({int(k.split(".")[2]) for k in tensors if k.startswith("model.layers.")})
@@ -385,7 +418,15 @@ def convert_tensors(
             if attn_mode == "q8":
                 out.append(_q8_tensor(f"{dst}.self_attn.{proj}", attn_weight))
             else:
-                out.append(_pq_tensor(f"{dst}.self_attn.{proj}", attn_weight, 16))
+                out.append(
+                    _pq_tensor(
+                        f"{dst}.self_attn.{proj}",
+                        attn_weight,
+                        16,
+                        input_importance=imp_for(f"{pre}.self_attn.{proj}.weight"),
+                        qat_iters=qat_iters,
+                    )
+                )
             out.append(
                 _f32_tensor(f"{dst}.self_attn.{proj}.bias", take(f"{pre}.self_attn.{proj}.bias"))
             )
@@ -399,12 +440,22 @@ def convert_tensors(
         for e in range(gate_up.shape[0]):
             out.append(
                 _pq_tensor(
-                    f"{dst}.mlp.experts.{e}.gate_up_proj", np.ascontiguousarray(gate_up[e].T), 32
+                    f"{dst}.mlp.experts.{e}.gate_up_proj",
+                    np.ascontiguousarray(gate_up[e].T),
+                    32,
+                    input_importance=imp_for(f"{pre}.mlp.experts.gate_up_proj"),
+                    qat_iters=qat_iters,
                 )
             )
             out.append(_f32_tensor(f"{dst}.mlp.experts.{e}.gate_up_proj.bias", gate_up_bias[e]))
             out.append(
-                _pq_tensor(f"{dst}.mlp.experts.{e}.down_proj", np.ascontiguousarray(down[e].T), 16)
+                _pq_tensor(
+                    f"{dst}.mlp.experts.{e}.down_proj",
+                    np.ascontiguousarray(down[e].T),
+                    16,
+                    input_importance=imp_for(f"{pre}.mlp.experts.down_proj"),
+                    qat_iters=qat_iters,
+                )
             )
             out.append(_f32_tensor(f"{dst}.mlp.experts.{e}.down_proj.bias", down_bias[e]))
     leftovers = set(tensors) - handled
@@ -422,12 +473,30 @@ def export_pint(
     embed_mode: str = "q8",
     attn_mode: str = "pq16",
     tokenizer_json: dict | None = None,
+    qat_importance_path: str | Path | None = None,
+    qat_iters: int = 8,
 ) -> dict:
     source_dir = Path(source_dir)
     out_path = Path(out_path)
     config = json.loads((source_dir / "config.json").read_text(encoding="utf-8"))
     tensors = _load_float_tensors(source_dir)
-    converted = convert_tensors(tensors, embed_mode=embed_mode, attn_mode=attn_mode, config=config)
+    qat_importance: dict[str, np.ndarray] | None = None
+    qat_sha = None
+    if qat_importance_path is not None:
+        import hashlib
+
+        raw = Path(qat_importance_path).read_bytes()
+        qat_sha = hashlib.sha256(raw).hexdigest()
+        with np.load(Path(qat_importance_path), allow_pickle=False) as data:
+            qat_importance = {k: np.asarray(data[k], dtype=np.float32) for k in data.files}
+    converted = convert_tensors(
+        tensors,
+        embed_mode=embed_mode,
+        attn_mode=attn_mode,
+        config=config,
+        qat_importance=qat_importance,
+        qat_iters=qat_iters,
+    )
     if tokenizer_json is None:
         tok_path = source_dir / "tokenizer.json"
         if not tok_path.is_file():
@@ -444,6 +513,11 @@ def export_pint(
         "source_dir": str(source_dir),
         "embed_mode": embed_mode,
         "attn_mode": attn_mode,
+        "qat": (
+            {"enabled": True, "importance_sha256": qat_sha, "iters": qat_iters}
+            if qat_importance is not None
+            else {"enabled": False}
+        ),
         "config": config,
         "tensors": [
             {
@@ -581,8 +655,17 @@ if __name__ == "__main__":
     ap.add_argument("out_path")
     ap.add_argument("--embed-mode", default="q8", choices=["q8", "pq32"])
     ap.add_argument("--attn-mode", default="pq16", choices=["pq16", "q8"])
+    ap.add_argument("--qat-importance", default=None)
+    ap.add_argument("--qat-iters", type=int, default=8)
     a = ap.parse_args()
-    m = export_pint(a.source_dir, a.out_path, embed_mode=a.embed_mode, attn_mode=a.attn_mode)
+    m = export_pint(
+        a.source_dir,
+        a.out_path,
+        embed_mode=a.embed_mode,
+        attn_mode=a.attn_mode,
+        qat_importance_path=a.qat_importance,
+        qat_iters=a.qat_iters,
+    )
     print(
         f"wrote {a.out_path}: {Path(a.out_path).stat().st_size} bytes, whole-model BPW {m['whole_model_bpw_measured']:.3f}"
     )

@@ -56,6 +56,16 @@ Leave Termux's battery optimization OFF (App info → Battery → Unrestricted) 
 
 Windows 11 / Linux: see `scripts/build_runtime_windows.ps1` / `scripts/build_runtime_linux.sh` — same `cargo build --release`, binary in `runtime/target/release/`.
 
+## Making the quantized model actually good (QAT-style recovery)
+
+Plain PQ (k-means on weights alone) ignores which input channels the model actually uses. pintoss now has an activation-aware recovery path, researched against AQLM/GPTQ/AWQ/EfficientQAT (16-agent browser+research pass):
+
+- **Weighted PQ:** codebooks are trained under a diagonal-Hessian metric — per-input-channel importance = mean-square calibration activations — so centroids spend capacity where activations live. Closed-form optimal row-scale refinement follows (`pintoss/qat.py`). On skewed-activation tests this cuts activation-weighted output error ~25% vs plain PQ. Format/runtime unchanged (same codes/codebook shapes; exporter rewrites them atomically in one file write).
+- **Exporter/Kaggle wiring:** `export-pint --qat-importance importance.npz` (per-tensor importance keyed by HF tensor name, missing key = loud failure) and a `qat_refine` Kaggle stage (`run_qat = true` in `pintoss.toml`) feeding the subbit track. Off by default until importance capture lands.
+- **Activation capture (phase 2, designed):** hooks on the HF MXFP4 model split across both T4s (layer split ~6.9 GB/GPU), accumulating per-linear mean-square statistics + subsampled activations — never full activations. Calibration guidance from research: **256k–512k tokens** (128k minimum for MoE expert coverage), 2048-token packing, document-level train/dev/locked-test splits decontaminated against eval probes.
+- **Both GPUs:** llama.cpp imatrix/perplexity/chat now auto-split across detected GPUs (`--tensor-split 0.5,0.5 --split-mode layer`, verified flag spellings in llama.cpp multi-gpu docs; `llama-quantize` itself is CPU-only by design). If the CUDA build fails (seen on Kaggle CUDA 13), the pipeline falls back to CPU instead of dying. The phase-2 layerwise training merges per-GPU Gram statistics exactly (`all_reduce` of ΣXᵀX), once per layer — no gradient-sync storm.
+- **Honest ceiling:** full end-to-end QAT does not fit Kaggle 2×T4 (EfficientQAT Block-AP ≈10–18 h at 20B scale with bespoke MoE code). Blockwise codebook/scale training is the feasible subset; expect meaningful recovery, **not** a ≤1.10 perplexity ratio at ~0.35 BPW experts. Proof protocol: `pintoss-runtime ppl` on held-out text, PQ-before vs PQ-after vs MXFP4, paired bootstrap — claim “helps” only if held-out PPL improves ≥3% on both raw and chat data.
+
 ## Producing a .pint
 
 ```bash

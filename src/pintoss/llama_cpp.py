@@ -79,6 +79,18 @@ def build_target_command(
     ]
 
 
+def tensor_split_for(gpu_count: int) -> str | None:
+    """Equal --tensor-split ratios for N>=2 GPUs (llama.cpp multi-GPU), else None."""
+    if gpu_count < 2:
+        return None
+    each = 1.0 / gpu_count
+    parts = []
+    for _ in range(gpu_count):
+        s = f"{each:.4f}".rstrip("0").rstrip(".")
+        parts.append(s if s else "0")
+    return ",".join(parts)
+
+
 def imatrix_command(
     *,
     model: str | Path,
@@ -90,6 +102,7 @@ def imatrix_command(
     parse_special: bool = False,
     chunks: int | None = None,
     save_frequency: int | None = None,
+    tensor_split: str | None = None,
 ) -> list[str]:
     cmd = [
         str(binary),
@@ -109,6 +122,8 @@ def imatrix_command(
     ]
     if parse_special:
         cmd.append("--parse-special")
+    if tensor_split:
+        cmd += ["--tensor-split", tensor_split, "--split-mode", "layer"]
     if chunks is not None:
         cmd += ["--chunks", str(chunks)]
     if save_frequency is not None:
@@ -166,6 +181,7 @@ def perplexity_command(
     chunks: int | None = None,
     threads: int | None = None,
     parse_special: bool = False,
+    tensor_split: str | None = None,
 ) -> list[str]:
     cmd = [
         str(binary),
@@ -178,6 +194,8 @@ def perplexity_command(
         "-ngl",
         str(ngl),
     ]
+    if tensor_split:
+        cmd += ["--tensor-split", tensor_split, "--split-mode", "layer"]
     if parse_special:
         cmd.append("--parse-special")
     if chunks is not None:
@@ -199,6 +217,7 @@ def chat_command(
     temp: float = 0.0,
     seed: int = 42,
     reasoning_effort: str = "low",
+    tensor_split: str | None = None,
 ) -> list[str]:
     # Harmony format is mandatory for gpt-oss; llama-cli applies the GGUF
     # chat template in converse mode. Reasoning effort is a system-level
@@ -222,6 +241,8 @@ def chat_command(
         full_prompt,
         "--no-display-prompt",
     ]
+    if tensor_split:
+        cmd += ["--tensor-split", tensor_split, "--split-mode", "layer"]
     if threads:
         cmd += ["-t", str(threads)]
     return cmd

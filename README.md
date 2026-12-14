@@ -22,7 +22,7 @@ pkg install -y rust clang pkg-config && cd pintoss/runtime && cargo build --rele
 ./target/release/pintoss-runtime chat --model ../model.pint --ctx 32768 --kv q4
 ```
 
-Full design, budget math, honest tok/s expectations, and phase-2 gaps: **[docs/PHONE_RUNTIME.md](docs/PHONE_RUNTIME.md)**. llama.cpp/GGUF below stays as the laptop fallback + Kaggle quality-gate vehicle.
+Full design, budget math, honest tok/s expectations, and phase-2 gaps: **[docs/PHONE_RUNTIME.md](docs/PHONE_RUNTIME.md)**. llama.cpp/GGUF below stays as the laptop fallback + Kaggle quality-gate vehicle. The Kaggle pipeline also uses **both GPUs** when present (`--tensor-split` layer mode for imatrix/perplexity/chat, auto-detected; CPU fallback if the CUDA build fails), and QAT-style activation-weighted PQ refinement is available in the exporter (`--qat-importance`) — see PHONE_RUNTIME.md.
 
 ## One command on Kaggle
 

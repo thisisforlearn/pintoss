@@ -27,6 +27,8 @@ import threading
 import time
 from pathlib import Path
 
+import numpy as np
+
 from pintoss import llama_cpp
 from pintoss.calibration import build_calibration_files, download_wikitext2_text
 from pintoss.config import PintossConfig
@@ -47,6 +49,7 @@ STAGES = [
     "build_llama_cpp",
     "calibration",
     "imatrix",
+    "qat_refine",
     "baseline_eval",
     "quantize_ladder",
     "subbit_track",
@@ -144,13 +147,13 @@ def resume_verified(
         if local is None:
             state.tensors.pop(tensor_name, None)
             notes.append(f"tensor {tensor_name}: local file missing, will redo")
-            if tensor_name.startswith("subbit/"):
+            if tensor_name.startswith("subbit/") or tensor_name == "qat-importance.npz":
                 subbit_reset_needed = True
             continue
         if sha256_file(local) != rec.get("sha256"):
             state.tensors.pop(tensor_name, None)
             notes.append(f"tensor {tensor_name}: hash mismatch, will redo")
-            if tensor_name.startswith("subbit/"):
+            if tensor_name.startswith("subbit/") or tensor_name == "qat-importance.npz":
                 subbit_reset_needed = True
     if subbit_reset_needed and state.is_done("subbit_track"):
         rec_stage = state.stage("subbit_track")
@@ -175,6 +178,8 @@ def resume_verified(
             return (wd / "calibration" / "calibration_harmony.txt").is_file()
         if stage_name == "imatrix":
             return (wd / "imatrix.gguf").is_file()
+        if stage_name == "qat_refine":
+            return (wd / "qat-importance.npz").is_file()
         if stage_name == "baseline_eval":
             return (wd / "baseline-metrics.json").is_file()
         if stage_name == "quantize_ladder":
@@ -205,6 +210,21 @@ def resume_verified(
             rec.detail = "reset on resume: local artifact missing (new Kaggle session?)"
             notes.append(f"stage {stage_name} reset (artifact missing locally)")
     return notes
+
+
+def detect_gpu_count(runner, cfg: PintossConfig) -> int:
+    """GPUs to split llama.cpp across: config override, else nvidia-smi, else 1."""
+    if cfg.gpu_count > 0:
+        return cfg.gpu_count
+    try:
+        rc, out = runner(["nvidia-smi", "-L"])
+        if rc == 0:
+            n = sum(1 for line in out.splitlines() if line.strip().startswith("GPU "))
+            if n >= 1:
+                return min(8, n)
+    except Exception:
+        pass
+    return 1
 
 
 def _check_corrupt_state(state: CheckpointState, where: str) -> None:
@@ -256,6 +276,8 @@ def plan_stages(cfg: PintossConfig) -> list[str]:
     stages = list(STAGES)
     if not cfg.run_subbit:
         stages.remove("subbit_track")
+    if not cfg.run_qat:
+        stages.remove("qat_refine")
     return stages
 
 
@@ -476,6 +498,19 @@ def run_pipeline(
             cand = bin_dir / name
             return str(cand if cand.exists() else build_dir / name)
 
+        # both-GPUs wiring: layer-split across all detected GPUs (e.g. Kaggle
+        # 2xT4) for imatrix/perplexity/chat; never under the CPU fallback build.
+        _build_detail = (
+            state.stage("build_llama_cpp").detail if state.is_done("build_llama_cpp") else ""
+        )
+        _gpu_count = 1 if "cuda=OFF" in _build_detail else detect_gpu_count(runner, cfg)
+        tensor_split = llama_cpp.tensor_split_for(_gpu_count)
+        if tensor_split:
+            print(
+                f"[pintoss] using {_gpu_count} GPUs with --tensor-split {tensor_split} (layer mode)",
+                flush=True,
+            )
+
         # ---- calibration ------------------------------------------------
         calib_dir = workdir / "calibration"
         if not state.is_done("calibration"):
@@ -506,6 +541,7 @@ def run_pipeline(
                     ctx=cfg.imatrix_ctx,
                     parse_special=True,
                     save_frequency=64,
+                    tensor_split=tensor_split,
                 ),
                 label="imatrix harmony",
             )
@@ -522,6 +558,7 @@ def run_pipeline(
                         ctx=cfg.imatrix_ctx,
                         parse_special=False,
                         save_frequency=64,
+                        tensor_split=tensor_split,
                     ),
                     label="imatrix raw",
                 )
@@ -542,6 +579,63 @@ def run_pipeline(
             uploader.upload_file(imatrix_file, f"ckpt/imatrix/{imatrix_file.name}", state=state)
             uploader.upload_state(state, state_path)
 
+        # ---- QAT refinement (activation-weighted PQ) --------------------
+        # Validates/copies the importance .npz; the subbit/exporter stages
+        # consume it. No file configured -> recorded skip (PENDING, retryable),
+        # never a silent plain-quantize.
+        qat_importance_data: dict | None = None
+        if cfg.run_qat:
+            qat_dest = workdir / "qat-importance.npz"
+
+            def _load_qat_dict(path: Path) -> dict:
+                with np.load(path, allow_pickle=False) as data:
+                    out = {}
+                    for k in data.files:
+                        arr = np.asarray(data[k], dtype=np.float32)
+                        if arr.ndim != 1 or not np.isfinite(arr).all() or (arr < 0).any():
+                            raise ValueError(f"qat importance {k}: must be finite 1-D >= 0")
+                        out[k] = arr
+                    return out
+
+            if not state.is_done("qat_refine"):
+                state.start_stage("qat_refine")
+                try:
+                    if not cfg.qat_importance_file:
+                        summary["qat"] = {
+                            "status": "skipped",
+                            "reason": "no qat_importance_file configured",
+                        }
+                        state.reset_stage(
+                            "qat_refine", "skipped: no qat_importance_file configured"
+                        )
+                    else:
+                        src_path = Path(cfg.qat_importance_file)
+                        if not src_path.is_absolute():
+                            src_path = root / src_path
+                        if not src_path.is_file():
+                            raise FileNotFoundError(f"qat importance file not found: {src_path}")
+                        qat_importance_data = _load_qat_dict(src_path)
+                        shutil.copyfile(src_path, qat_dest)
+                        state.mark_tensor_done(
+                            qat_dest.name,
+                            sha256=sha256_file(qat_dest),
+                            n_bytes=qat_dest.stat().st_size,
+                        )
+                        uploader.upload_file(qat_dest, "ckpt/qat/qat-importance.npz", state=state)
+                        state.finish_stage(
+                            "qat_refine",
+                            f"{len(qat_importance_data)} tensors iters={cfg.qat_iters}",
+                        )
+                        summary["qat"] = {"status": "done", "tensors": len(qat_importance_data)}
+                except Exception as exc:
+                    state.fail_stage("qat_refine", f"non-fatal: {exc}")
+                    summary["qat"] = {"status": "failed_non_fatal", "error": str(exc)}
+                    print(f"[pintoss] qat_refine non-fatal failure: {exc}", flush=True)
+                state.save(state_path)
+                uploader.upload_state(state, state_path)
+            elif qat_dest.is_file():
+                qat_importance_data = _load_qat_dict(qat_dest)
+
         # eval corpus = HELD-OUT files (disjoint from imatrix training data —
         # scoring the training distribution would flatter every candidate)
         eval_file = calib_dir / "calibration_harmony.txt"
@@ -561,6 +655,7 @@ def run_pipeline(
                     threads=cfg.n_threads,
                     chunks=16,
                     parse_special="harmony" in eval_file.name,
+                    tensor_split=tensor_split,
                 ),
                 label=f"perplexity {model.name}",
             )
@@ -573,6 +668,7 @@ def run_pipeline(
                     prompt=prompt,
                     binary=bin_path("llama-cli"),
                     threads=cfg.n_threads,
+                    tensor_split=tensor_split,
                 )
                 rc, out = runner(argv)
                 return out if rc == 0 else ""
@@ -793,7 +889,13 @@ def run_pipeline(
             try:
                 from pintoss.subbit_track import run_subbit_track
 
-                result = run_subbit_track(cfg=cfg, workdir=workdir, state=state, uploader=uploader)
+                result = run_subbit_track(
+                    cfg=cfg,
+                    workdir=workdir,
+                    state=state,
+                    uploader=uploader,
+                    qat_importance=qat_importance_data,
+                )
                 summary["subbit"] = result
                 status = result.get("status", "done")
                 if status == "skipped":

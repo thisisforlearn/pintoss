@@ -21,6 +21,11 @@ workdir = "work"
 # rungs. The GGUF rung that ships is the smallest one passing the <=10% gate.
 recipes = ["pintoss-subbit-08", "pintoss-iq1-mix", "pintoss-iq2-mix", "pintoss-q2-mix", "pintoss-q4-mix"]
 run_subbit = true
+# QAT-style activation-weighted PQ refinement (needs an importance .npz;
+# see docs/PHONE_RUNTIME.md). Off by default until capture tooling lands.
+run_qat = false
+qat_importance_file = ""
+qat_iters = 8
 subbit_source_dir = ""
 
 max_ppl_ratio = 1.10
@@ -28,6 +33,8 @@ max_qa_relative_drop = 0.10
 max_hallucinations = 2
 
 checkpoint_interval_s = 3600
+# 0 = auto-detect (nvidia-smi); 2 = split imatrix/perplexity/chat across both T4s
+gpu_count = 0
 llama_cpp_repo = "https://github.com/ggml-org/llama.cpp"
 llama_cpp_ref = "master"
 n_threads = 4

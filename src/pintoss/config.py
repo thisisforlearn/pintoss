@@ -41,6 +41,10 @@ class PintossConfig:
         "pintoss-q4-mix",
     )
     run_subbit: bool = True
+    # QAT-style activation-weighted PQ refinement (see pintoss.qat).
+    run_qat: bool = False
+    qat_importance_file: str = ""
+    qat_iters: int = 8
     # Optional dir of FLOAT safetensors shards for the subbit track.
     subbit_source_dir: str = ""
     # Quality gate thresholds (actually consumed by kaggle_run -> evalgate).
@@ -53,6 +57,9 @@ class PintossConfig:
     llama_cpp_repo: str = "https://github.com/ggml-org/llama.cpp"
     llama_cpp_ref: str = "master"
     n_threads: int = 4
+    # 0 = auto-detect GPUs (nvidia-smi); >=2 enables llama.cpp --tensor-split
+    # layer mode across that many GPUs for imatrix/perplexity/chat.
+    gpu_count: int = 0
     imatrix_ctx: int = 2048
     dry_run: bool = False
     extra: dict = field(default_factory=dict)
@@ -69,6 +76,22 @@ class PintossConfig:
             raise ConfigError(f"n_threads must be int, got {self.n_threads!r}")
         if isinstance(self.imatrix_ctx, bool) or not isinstance(self.imatrix_ctx, int):
             raise ConfigError(f"imatrix_ctx must be int, got {self.imatrix_ctx!r}")
+        if (
+            isinstance(self.gpu_count, bool)
+            or not isinstance(self.gpu_count, int)
+            or not (0 <= self.gpu_count <= 8)
+        ):
+            raise ConfigError(f"gpu_count must be int 0..8 (0=auto), got {self.gpu_count!r}")
+        if not isinstance(self.run_qat, bool):
+            raise ConfigError(f"run_qat must be bool, got {self.run_qat!r}")
+        if (
+            isinstance(self.qat_iters, bool)
+            or not isinstance(self.qat_iters, int)
+            or self.qat_iters < 1
+        ):
+            raise ConfigError(f"qat_iters must be int >= 1, got {self.qat_iters!r}")
+        if not isinstance(self.qat_importance_file, str):
+            raise ConfigError("qat_importance_file must be str")
         if isinstance(self.checkpoint_interval_s, bool) or not isinstance(
             self.checkpoint_interval_s, int
         ):
