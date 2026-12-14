@@ -53,8 +53,7 @@ def build_commands(
     # root, which has no CMakeLists.txt), not the llama.cpp clone. No -G
     # Ninja: the default generator is always present; -j goes to the build.
     cmd = ["cmake", "-S", str(source_dir), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"]
-    if cuda:
-        cmd.append("-DGGML_CUDA=ON")
+    cmd.append("-DGGML_CUDA=ON" if cuda else "-DGGML_CUDA=OFF")
     return cmd
 
 

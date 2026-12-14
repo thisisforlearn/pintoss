@@ -99,6 +99,11 @@ def test_llama_commands_shape():
     assert "--parse-special" in im and "--output-format" in im
     merge = llama_cpp.imatrix_merge_command(outfile="o.gguf", in_files=["a.gguf", "b.gguf"])
     assert merge.count("--in-file") == 2
+    # Kaggle CUDA13 regression: -S must point at the clone; CPU fallback flag must exist
+    on = llama_cpp.build_commands(source_dir="llama.cpp", build_dir="llama.cpp/build", cuda=True)
+    off = llama_cpp.build_commands(source_dir="llama.cpp", build_dir="llama.cpp/build", cuda=False)
+    assert "-S" in on and "-DGGML_CUDA=ON" in on
+    assert "-DGGML_CUDA=OFF" in off
 
 
 def test_kaggle_plan_and_no_token_leak(tmp_path):

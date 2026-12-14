@@ -419,13 +419,42 @@ def run_pipeline(
         if not state.is_done("build_llama_cpp"):
             state.start_stage("build_llama_cpp")
             _ensure_llama_clone(runner, cfg, llama_dir)
-            run_checked(
-                runner,
-                llama_cpp.build_commands(
-                    source_dir=str(llama_dir), build_dir=str(build_dir), jobs=cfg.n_threads
-                ),
-                label="cmake configure",
-            )
+            cuda_ok = True
+            try:
+                run_checked(
+                    runner,
+                    llama_cpp.build_commands(
+                        source_dir=str(llama_dir),
+                        build_dir=str(build_dir),
+                        jobs=cfg.n_threads,
+                        cuda=True,
+                    ),
+                    label="cmake configure",
+                )
+            except RuntimeError as exc:
+                # Observed on Kaggle (CUDA 13.0 + llama.cpp master): ggml-cuda
+                # links CUDA::cuda_driver, a target FindCUDAToolkit did not
+                # create -> CMake generate fails. Quantization is CPU-bound
+                # anyway; fall back to a CPU-only build instead of dying.
+                # imatrix/perplexity then run on CPU (slower, still correct;
+                # -ngl flags are harmless with only the CPU backend present).
+                print(
+                    f"[pintoss] CUDA cmake configure failed ({exc}); "
+                    "falling back to CPU-only llama.cpp build",
+                    flush=True,
+                )
+                shutil.rmtree(build_dir, ignore_errors=True)
+                cuda_ok = False
+                run_checked(
+                    runner,
+                    llama_cpp.build_commands(
+                        source_dir=str(llama_dir),
+                        build_dir=str(build_dir),
+                        jobs=cfg.n_threads,
+                        cuda=False,
+                    ),
+                    label="cmake configure (CPU fallback)",
+                )
             run_checked(
                 runner,
                 llama_cpp.build_target_command(build_dir=str(build_dir), jobs=cfg.n_threads),
@@ -436,7 +465,9 @@ def run_pipeline(
                 raise RuntimeError(
                     f"llama.cpp build produced no llama-quantize binary in {bin_dir}"
                 )
-            state.finish_stage("build_llama_cpp", cfg.llama_cpp_ref)
+            state.finish_stage(
+                "build_llama_cpp", cfg.llama_cpp_ref + ("" if cuda_ok else " cuda=OFF-fallback")
+            )
             state.save(state_path)
             uploader.upload_state(state, state_path)
 
