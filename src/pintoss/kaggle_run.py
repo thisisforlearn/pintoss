@@ -107,17 +107,31 @@ def cuda_driver_stub_include(workdir: Path) -> str | None:
     (configure then falls back to CPU as before)."""
     import ctypes.util
 
-    candidates = [
-        ctypes.util.find_library("cuda"),
-        "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
-        "/usr/lib64/libcuda.so.1",
-        "/usr/local/cuda/lib64/stubs/libcuda.so",
+    sonames = [ctypes.util.find_library("cuda"), "libcuda.so.1", "libcuda.so"]
+    search_dirs = [
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib",
+        "/usr/local/cuda/lib64/stubs",
+        "/usr/local/cuda/lib64",
     ]
-    lib = next((c for c in candidates if c and Path(c).exists()), None)
+    lib = None
+    for cand in sonames:
+        if not cand:
+            continue
+        p = Path(cand)
+        if p.is_absolute() and p.exists():
+            lib = str(p)
+            break
+        # bare soname (e.g. "libcuda.so.1"): resolve against standard dirs
+        for d in search_dirs:
+            hit = Path(d) / Path(cand).name
+            if hit.exists():
+                lib = str(hit)
+                break
+        if lib:
+            break
     if lib is None:
-        # find_library may return a bare soname resolvable only by the loader;
-        # CMake can link it by soname via IMPORTED_LOCATION if the file exists
-        # under standard paths — otherwise give up cleanly.
         return None
     inc = workdir / "cuda-driver-stub.cmake"
     inc.parent.mkdir(parents=True, exist_ok=True)
@@ -268,19 +282,37 @@ def resume_verified(
     return notes
 
 
-def detect_gpu_count(runner, cfg: PintossConfig) -> int:
-    """GPUs to split llama.cpp across: config override, else nvidia-smi, else 1."""
+def detect_gpus(runner, cfg: PintossConfig) -> tuple[int, bool]:
+    """(count, present): raw nvidia-smi count; config override counts as present."""
     if cfg.gpu_count > 0:
-        return cfg.gpu_count
+        return cfg.gpu_count, True
     try:
         rc, out = runner(["nvidia-smi", "-L"])
         if rc == 0:
             n = sum(1 for line in out.splitlines() if line.strip().startswith("GPU "))
-            if n >= 1:
-                return min(8, n)
+            return n, n > 0
     except Exception:
         pass
-    return 1
+    return 0, False
+
+
+def detect_gpu_count(runner, cfg: PintossConfig) -> int:
+    """GPUs to split llama.cpp across: config override, else detected, else 1."""
+    count, present = detect_gpus(runner, cfg)
+    return count if present else 1
+
+
+def detect_cuda_arch(runner) -> str:
+    """First GPU's compute capability without the dot (e.g. '7.5' -> '75'), else '75'."""
+    try:
+        rc, out = runner(["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"])
+        if rc == 0:
+            first = out.strip().splitlines()[0].strip().replace(".", "")
+            if first.isdigit():
+                return first
+    except Exception:
+        pass
+    return "75"
 
 
 def _check_corrupt_state(state: CheckpointState, where: str) -> None:
@@ -424,6 +456,7 @@ def run_pipeline(
             )
             state = CheckpointState.load(Path(remote_state))
             _check_corrupt_state(state, "remote HF state.json")
+            uploader.seed_state_signature(state)  # dedup: unchanged manifest won't re-upload
             print("[pintoss] resumed manifest from HF state.json", flush=True)
             notes = resume_verified(state, workdir, cfg)
             for note in notes:
@@ -496,59 +529,118 @@ def run_pipeline(
             uploader.upload_state(state, state_path)
 
         # ---- build llama.cpp -------------------------------------------
+        # Resumed CPU-fallback build on a GPU session must NOT silently
+        # continue (that burns GPU quota on CPU work): force a rebuild.
+        _gpu_count_raw, _gpu_present = detect_gpus(runner, cfg)
+        if (
+            state.is_done("build_llama_cpp")
+            and cfg.require_gpu
+            and _gpu_present
+            and "cuda=ON-verified" not in state.stage("build_llama_cpp").detail
+        ):
+            print("[pintoss] previous build was not verified-CUDA; forcing rebuild", flush=True)
+            state.reset_stage("build_llama_cpp", "reset: unverified build on GPU session")
+            shutil.rmtree(build_dir, ignore_errors=True)
         if not state.is_done("build_llama_cpp"):
             state.start_stage("build_llama_cpp")
             _ensure_llama_clone(runner, cfg, llama_dir)
-            cuda_ok = True
-            try:
-                stub_inc = cuda_driver_stub_include(workdir)
-                run_checked(
-                    runner,
-                    llama_cpp.build_commands(
-                        source_dir=str(llama_dir),
-                        build_dir=str(build_dir),
-                        jobs=cfg.n_threads,
+            cuda_arch = detect_cuda_arch(runner) if _gpu_present else None
+            stub_inc = cuda_driver_stub_include(workdir)
+            attempts: list[dict] = []
+            if _gpu_present:
+                attempts += [
+                    dict(
+                        label="cmake configure (CUDA NO_VMM)",
                         cuda=True,
+                        cuda_no_vmm=True,
                         project_include=stub_inc,
+                        cuda_arch=cuda_arch,
                     ),
-                    label="cmake configure",
-                )
-            except RuntimeError as exc:
-                # Observed on Kaggle (CUDA 13.0 + llama.cpp master): ggml-cuda
-                # links CUDA::cuda_driver, a target FindCUDAToolkit did not
-                # create -> CMake generate fails. Quantization is CPU-bound
-                # anyway; fall back to a CPU-only build instead of dying.
-                # imatrix/perplexity then run on CPU (slower, still correct;
-                # -ngl flags are harmless with only the CPU backend present).
-                print(
-                    f"[pintoss] CUDA cmake configure failed ({exc}); "
-                    "falling back to CPU-only llama.cpp build",
-                    flush=True,
-                )
-                shutil.rmtree(build_dir, ignore_errors=True)
-                cuda_ok = False
-                run_checked(
-                    runner,
-                    llama_cpp.build_commands(
-                        source_dir=str(llama_dir),
-                        build_dir=str(build_dir),
-                        jobs=cfg.n_threads,
+                    dict(
+                        label="cmake configure (CUDA plain)",
+                        cuda=True,
+                        cuda_no_vmm=False,
+                        project_include=stub_inc,
+                        cuda_arch=cuda_arch,
+                    ),
+                ]
+            if not (cfg.require_gpu and _gpu_present):
+                attempts.append(
+                    dict(
+                        label="cmake configure (CPU)",
                         cuda=False,
-                    ),
-                    label="cmake configure (CPU fallback)",
+                        cuda_no_vmm=False,
+                        project_include=None,
+                        cuda_arch=None,
+                    )
                 )
-            run_checked(
-                runner,
-                llama_cpp.build_target_command(build_dir=str(build_dir), jobs=cfg.n_threads),
-                label="cmake build",
-            )
-            built = [bin_dir / "llama-quantize", build_dir / "llama-quantize"]
-            if not any(p.is_file() for p in built):
+            cuda_ok = False
+            last_exc: Exception | None = None
+            for attempt in attempts:
+                is_cuda = attempt["cuda"]
+                try:
+                    print(f"[pintoss] build attempt: {attempt['label']}", flush=True)
+                    run_checked(
+                        runner,
+                        llama_cpp.build_commands(
+                            source_dir=str(llama_dir),
+                            build_dir=str(build_dir),
+                            jobs=cfg.n_threads,
+                            cuda=is_cuda,
+                            project_include=attempt["project_include"],
+                            cuda_no_vmm=attempt["cuda_no_vmm"],
+                            cuda_arch=attempt["cuda_arch"],
+                        ),
+                        label=attempt["label"],
+                    )
+                    run_checked(
+                        runner,
+                        llama_cpp.build_target_command(
+                            build_dir=str(build_dir), jobs=cfg.n_threads
+                        ),
+                        label="cmake build",
+                    )
+                    built = [bin_dir / "llama-quantize", build_dir / "llama-quantize"]
+                    if not any(p.is_file() for p in built):
+                        raise RuntimeError(
+                            f"llama.cpp build produced no llama-quantize binary in {bin_dir}"
+                        )
+                    if is_cuda:
+                        cli_probe = bin_dir / "llama-cli"
+                        if not cli_probe.is_file():
+                            cli_probe = build_dir / "llama-cli"
+                        rc, dev_out = runner([str(cli_probe), "--list-devices"])
+                        import re as _re
+
+                        has_cuda = bool(_re.search(r"(?m)^\s*CUDA\d+:", dev_out))
+                        if rc != 0 or not has_cuda:
+                            raise RuntimeError(
+                                f"--list-devices shows no CUDA device (rc={rc}): {dev_out[-500:]}"
+                            )
+                        cuda_ok = True
+                    break
+                except RuntimeError as exc:
+                    last_exc = exc
+                    print(
+                        f"[pintoss] build attempt failed ({is_cuda=}), trying next: {str(exc)[:300]}",
+                        flush=True,
+                    )
+                    shutil.rmtree(build_dir, ignore_errors=True)
+                    continue
+            else:
                 raise RuntimeError(
-                    f"llama.cpp build produced no llama-quantize binary in {bin_dir}"
-                )
+                    "llama.cpp build failed on all attempts "
+                    f"(gpus={_gpu_count_raw} present={_gpu_present} require_gpu={cfg.require_gpu}). "
+                    f"Last error: {last_exc}. Refusing silent CPU fallback on a GPU session."
+                ) from last_exc
             state.finish_stage(
-                "build_llama_cpp", cfg.llama_cpp_ref + ("" if cuda_ok else " cuda=OFF-fallback")
+                "build_llama_cpp",
+                cfg.llama_cpp_ref
+                + (
+                    f" cuda=ON-verified gpus={_gpu_count_raw} arch={cuda_arch}"
+                    if cuda_ok
+                    else " cuda=OFF-fallback"
+                ),
             )
             state.save(state_path)
             uploader.upload_state(state, state_path)

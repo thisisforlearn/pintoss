@@ -50,6 +50,22 @@ class FakeHfClient:
         info.private = self.private_repos.get(repo_id, False)
         return info
 
+    def get_paths_info(self, repo_id, paths=None, **kwargs):
+        import hashlib
+        from types import SimpleNamespace
+
+        out = []
+        for p in paths or []:
+            data = self.repos.get(repo_id, {}).get(p)
+            if data is not None:
+                out.append(
+                    SimpleNamespace(
+                        path=p,
+                        lfs={"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)},
+                    )
+                )
+        return out
+
     def upload_file(self, path_or_fileobj, path_in_repo, repo_id, commit_message="..."):
         self.calls.append(("upload_file", path_in_repo, repo_id))
         if path_in_repo in self.fail_permanent:

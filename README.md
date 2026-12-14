@@ -2,11 +2,11 @@
 
 **GPT-OSS-20B squeezed toward 0.80 bits-per-weight — and only shipped if it still talks properly.**
 
-pintoss quantizes `openai/gpt-oss-20b` on a **free Kaggle GPU** with **one paste**, checkpoints to Hugging Face **hourly with resume**, and picks the smallest model that passes a hard quality gate (≤10% measured drop vs the MXFP4 baseline). The result runs on this laptop (Intel i5-1335U + Iris Xe) with llama.cpp/GGUF.
+pintoss quantizes `openai/gpt-oss-20b` on a **free Kaggle GPU** with **one paste**, checkpoints to Hugging Face **every 30 min with resume (deduplicated uploads)**, and picks the smallest model that passes a hard quality gate (≤10% measured drop vs the MXFP4 baseline). The result runs on this laptop (Intel i5-1335U + Iris Xe) with llama.cpp/GGUF.
 
 > **Brutal honesty up front:** 0.80 BPW *as storage* is reachable (experimental product-VQ track, ~0.35–0.52 BPW experts). 0.80 BPW with ≤10% quality loss is **not supported by current research** — published sub-1-bit/2-BPW results show multi-fold perplexity damage, and GPT-OSS experts are already MXFP4 (requantizing them to IQ1 is double quantization). So pintoss does both tracks and lets the gate decide:
 > - **GGUF track (usable):** IQ1-mix → IQ2-mix → Q2-mix ladder with imatrix calibration. First rung with perplexity ratio ≤1.10 **and** QA/hallucination/smoke gates passing ships.
-> - **Sub-1-bit track (experimental):** per-matrix product vector quantization (experts ≈0.35 BPW by construction; whole-model projection 0.55 BPW with Q2-class non-experts, ~0.72–0.88 with Q8-class — the HF manifest reports the measured number), checkpointed hourly to HF with per-tensor reconstruction stats. **No chat-quality claim** — it has no llama.cpp runner, and quality is expected to be poor without recovery fine-tuning.
+> - **Sub-1-bit track (experimental):** per-matrix product vector quantization (experts ≈0.35 BPW by construction; whole-model projection 0.55 BPW with Q2-class non-experts, ~0.72–0.88 with Q8-class — the HF manifest reports the measured number), checkpointed every 30 min to HF with per-tensor reconstruction stats. **No chat-quality claim** — it has no llama.cpp runner, and quality is expected to be poor without recovery fine-tuning.
 
 ## 📱 Phone-first runtime (the main goal)
 
@@ -36,7 +36,7 @@ Then paste this single cell (`kaggle/pintoss-kaggle.ipynb` has the same cell wit
 
 (Idempotent: rerunning in a new session after a died one resumes from HF instead of failing on an existing clone.)
 
-That does everything: stages work in `/tmp` scratch (not the 20 GB-capped `/kaggle/working`), downloads the 12.1 GB MXFP4 GGUF from `ggml-org/gpt-oss-20b-GGUF`, builds llama.cpp, builds raw+Harmony imatrix calibration, evaluates the MXFP4 baseline, walks the quant ladder gating each rung, uploads checkpoints to HF hourly and after every stage, and writes a model card. Kaggle sessions die after ≤12 h — rerun the same cell in a new session and it resumes from HF `state.json`. Frozen limits: 12 h/session, ~30 GPU-hours/week.
+That does everything: stages work in `/tmp` scratch (not the 20 GB-capped `/kaggle/working`), downloads the 12.1 GB MXFP4 GGUF from `ggml-org/gpt-oss-20b-GGUF`, builds llama.cpp, builds raw+Harmony imatrix calibration, evaluates the MXFP4 baseline, walks the quant ladder gating each rung, uploads checkpoints to HF every 30 min (deduplicated by SHA-256) and after every stage, and writes a model card. Kaggle sessions die after ≤12 h — rerun the same cell in a new session and it resumes from HF `state.json`. Frozen limits: 12 h/session, ~30 GPU-hours/week.
 
 ## Running it on this laptop
 
@@ -69,11 +69,11 @@ Python quality tools (per project rules): `ruff check`, `ruff format`, `ty`/`pyr
 | Path | What |
 |---|---|
 | `kaggle/pintoss-kaggle.ipynb`, `kaggle/run.sh` | One-paste Kaggle entrypoints |
-| `src/pintoss/kaggle_run.py` | Pipeline: preflight → download → build → calibration → imatrix → ladder+gate → hourly HF checkpoints |
+| `src/pintoss/kaggle_run.py` | Pipeline: preflight → download → build → calibration → imatrix → ladder+gate → 30-min HF checkpoints |
 | `src/pintoss/recipes.py` | GGUF ladder + sub-1-bit profile, BPW accounting (measured file size wins) |
 | `src/pintoss/subbit.py` / `subbit_track.py` | Experimental product-VQ format + MXFP4 block dequantizer |
 | `src/pintoss/evalgate.py` / `probes.py` | ≤10% gate: PPL ratio + QA + hallucination traps + smoke + refusal |
-| `src/pintoss/state.py` / `hf_upload.py` | Atomic resumable manifest; idempotent hourly HF uploads |
+| `src/pintoss/state.py` / `hf_upload.py` | Atomic resumable manifest; deduplicated HF uploads with 30-min checkpoints |
 | `src/pintoss/runner.py` | RAM-aware llama.cpp commands for the i5-1335U / Iris Xe laptop |
 | `runtime/` | **pintoss-runtime (Rust)**: .pint reader, GPT-OSS forward, NEON/AVX2 PQ kernels, q4/q8 KV (32k), tokenizer, sampler, `chat`/`bench`/`info` CLI |
 | `src/pintoss/pint_export.py` | float safetensors → `.pint` exporter (PQ experts/attn, Q8/PQ embeddings, embedded TOK1 tokenizer + manifest) |

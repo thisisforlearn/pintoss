@@ -199,6 +199,39 @@ def test_hf_upload_permanent_failure_raises(tmp_path):
         up.upload_file(f, "ckpt/x/a.gguf")
 
 
+def test_hf_upload_dedup_remote_sha_without_manifest(tmp_path):
+    f = tmp_path / "big.gguf"
+    f.write_bytes(b"identical-bytes" * 100)
+    client = FakeHfClient()
+    up1 = HfUploader("neko-i-am-a-cat/pintoss", client=client, sleep_s=0)
+    up1.upload_file(f, "ckpt/source/big.gguf", state=CheckpointState())
+    calls_after_first = sum(1 for c in client.calls if c[0] == "upload_file")
+    # fresh uploader + fresh (lost) manifest: remote SHA alone must dedup
+    up2 = HfUploader("neko-i-am-a-cat/pintoss", client=client, sleep_s=0)
+    st2 = CheckpointState()
+    res = up2.upload_file(f, "ckpt/source/big.gguf", state=st2)
+    assert res["skipped"] is True
+    assert sum(1 for c in client.calls if c[0] == "upload_file") == calls_after_first
+    assert st2.uploaded_sha("ckpt/source/big.gguf") == res["sha256"]
+
+
+def test_upload_state_signature_skips_unchanged(tmp_path):
+    client = FakeHfClient()
+    up = HfUploader("neko-i-am-a-cat/pintoss", client=client, sleep_s=0)
+    st = CheckpointState(recipe="r")
+    sp = tmp_path / "state.json"
+    r1 = up.upload_state(st, sp)
+    assert not r1["skipped"]
+    r2 = up.upload_state(st, sp)
+    assert r2["skipped"] is True
+    # a semantic change (tensor done) must upload again
+    f = tmp_path / "x.bin"
+    f.write_bytes(b"x")
+    st.mark_tensor_done("x.bin", sha256=sha256_file(f), n_bytes=1)
+    r3 = up.upload_state(st, sp)
+    assert not r3["skipped"]
+
+
 def test_hf_upload_missing_token_errors_before_client():
     up = HfUploader("neko-i-am-a-cat/pintoss", token=None)
     with pytest.raises(RuntimeError):

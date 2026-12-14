@@ -92,6 +92,7 @@ class HfUploader:
             threading.RLock()
         )  # reentrant: upload_file nests it under the state lock (or itself when state=None)
         self._last_state_sha: str | None = None
+        self._last_state_sig: str | None = None
         self.plan: list[str] = []
 
     @property
@@ -137,13 +138,36 @@ class HfUploader:
                 return False
         return True  # fake clients in tests: manifest+commit check is the gate
 
+    def _remote_sha(self, path_in_repo: str) -> str | None:
+        """LFS sha256 of the remote file at path, or None (missing/non-LFS/unknown)."""
+        get_paths = getattr(self.client, "get_paths_info", None)
+        if not callable(get_paths):
+            return None
+        try:
+            result = get_paths(self.repo_id, paths=[path_in_repo])
+        except Exception:
+            return None
+        if not result:
+            return None
+        info = result[0]
+        lfs = getattr(info, "lfs", None)
+        if isinstance(lfs, dict):
+            return lfs.get("sha256")
+        if lfs is not None:
+            return getattr(lfs, "sha256", None)
+        return None
+
     def _already_uploaded(
         self, state: CheckpointState | None, path_in_repo: str, digest: str
     ) -> bool:
-        if state is None:
-            return False
         if path_in_repo == "state.json":
             return self._last_state_sha == digest
+        # strongest dedup: identical content already at the remote path
+        # (works even with a lost/stale local manifest, and across sessions)
+        if self._remote_sha(path_in_repo) == digest:
+            return True
+        if state is None:
+            return False
         if state.uploaded_sha(path_in_repo) != digest:
             return False
         record = state.uploads.get(path_in_repo, {})
@@ -167,6 +191,12 @@ class HfUploader:
                 digest = sha256_file(local_path)
                 size = local_path.stat().st_size
                 if self._already_uploaded(state, path_in_repo, digest):
+                    if (
+                        state is not None
+                        and path_in_repo != "state.json"
+                        and state.uploaded_sha(path_in_repo) != digest
+                    ):
+                        state.record_upload(path_in_repo, sha256=digest, commit=None, n_bytes=size)
                     return {
                         "path": path_in_repo,
                         "sha256": digest,
@@ -225,14 +255,32 @@ class HfUploader:
             "dry_run": False,
         }
 
+    def seed_state_signature(self, state: CheckpointState) -> None:
+        """Seed the dedup signature from a manifest just downloaded from HF,
+        so the first hourly upload in a resumed session is also skipped when
+        nothing semantically changed."""
+        self._last_state_sig = state.signature()
+
     def upload_state(self, state: CheckpointState, local_state_path: str | Path) -> dict:
         state.save(local_state_path)
-        return self.upload_file(
+        sig = state.signature()
+        if sig == self._last_state_sig and self._remote_exists("state.json"):
+            return {
+                "path": "state.json",
+                "sha256": sha256_file(local_state_path),
+                "commit": None,
+                "skipped": True,
+                "bytes": Path(local_state_path).stat().st_size,
+                "dry_run": self.dry_run,
+            }
+        result = self.upload_file(
             local_state_path,
             "state.json",
             state=state,
             commit_message="pintoss: checkpoint manifest",
         )
+        self._last_state_sig = sig
+        return result
 
     def upload_checkpoint_files(
         self,

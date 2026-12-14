@@ -55,8 +55,11 @@ class PintossConfig:
     max_ppl_ratio: float = 1.10
     max_qa_relative_drop: float = 0.10
     max_hallucinations: int = 2
-    # Hourly checkpoint uploads to HF (seconds).
-    checkpoint_interval_s: int = 3600
+    # Checkpoint uploads to HF (seconds). Default 30 min.
+    checkpoint_interval_s: int = 1800
+    # Kaggle GPU sessions: never silently burn GPU quota on a CPU fallback
+    # build. If GPUs are present but the CUDA build fails, fail loudly.
+    require_gpu: bool = False  # pintoss.toml (Kaggle profile) sets true
     # llama.cpp pin (branch name or full commit SHA; checked out explicitly).
     llama_cpp_repo: str = "https://github.com/ggml-org/llama.cpp"
     llama_cpp_ref: str = "master"
@@ -98,6 +101,8 @@ class PintossConfig:
             raise ConfigError("qat_importance_file must be str")
         if not isinstance(self.export_pint_phone, bool):
             raise ConfigError(f"export_pint_phone must be bool, got {self.export_pint_phone!r}")
+        if not isinstance(self.require_gpu, bool):
+            raise ConfigError(f"require_gpu must be bool, got {self.require_gpu!r}")
         if self.pint_profile not in ("phone-fast-v2", "phone-fast", "phone"):
             raise ConfigError(
                 f"pint_profile must be phone-fast-v2|phone-fast|phone, got {self.pint_profile!r}"

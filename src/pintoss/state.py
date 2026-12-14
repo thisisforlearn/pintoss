@@ -148,6 +148,30 @@ class CheckpointState:
             st.history = [h for h in hist if isinstance(h, dict)]
         return st
 
+    def signature(self) -> str:
+        """Canonical hash of SEMANTIC state (ignores volatile timestamps).
+
+        Used to skip redundant state.json uploads: two manifests differing
+        only in updated_at/history timestamps have the same signature.
+        History event content (recipe/source_sha256 decisions) is retained.
+        """
+        import copy
+
+        with self._lock:
+            data = copy.deepcopy(self.to_dict())
+        for rec in data.get("stages", {}).values():
+            if isinstance(rec, dict):
+                rec.pop("updated_at", None)
+        for section in ("tensors", "uploads"):
+            for rec in data.get(section, {}).values():
+                if isinstance(rec, dict):
+                    rec.pop("at", None)
+        for event in data.get("history", []):
+            if isinstance(event, dict):
+                event.pop("at", None)
+        payload = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
     def save(self, path: str | Path) -> None:
         path = Path(path)
         with self._lock:

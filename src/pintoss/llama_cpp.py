@@ -49,6 +49,8 @@ def build_commands(
     jobs: int = 4,
     cuda: bool = True,
     project_include: str | None = None,
+    cuda_no_vmm: bool = False,
+    cuda_arch: str | None = None,
 ) -> list[str]:
     # -S is mandatory: without it cmake configures the CWD (the pintoss repo
     # root, which has no CMakeLists.txt), not the llama.cpp clone. No -G
@@ -57,6 +59,12 @@ def build_commands(
     cmd.append("-DGGML_CUDA=ON" if cuda else "-DGGML_CUDA=OFF")
     if cuda and project_include:
         cmd.append(f"-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES={project_include}")
+    if cuda and cuda_no_vmm:
+        # upstream switch: skips linking CUDA::cuda_driver entirely (the
+        # target FindCUDAToolkit fails to create on Kaggle CUDA 13 images)
+        cmd.append("-DGGML_CUDA_NO_VMM=ON")
+    if cuda and cuda_arch:
+        cmd.append(f"-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}")
     return cmd
 
 
