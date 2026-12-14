@@ -94,6 +94,48 @@ def test_plan_stages_qat_gating():
     assert "qat_refine" in plan_stages(PintossConfig(run_qat=True))
 
 
+def test_router_correction_recovers_shift():
+    from pintoss.qat import apply_router_correction, fit_router_correction
+
+    rng = np.random.default_rng(0)
+    n, e = 4096, 32
+    teacher = rng.standard_normal((n, e))
+    delta_true = rng.standard_normal(e)
+    student = 1.7 * (teacher + delta_true[None, :])
+    out = fit_router_correction(teacher, student, topk=4)
+    assert out["load_tv_after"] < out["load_tv_before"] / 3
+    assert out["load_tv_after"] < 0.1
+    assert np.corrcoef(out["delta_bias"], -1.7 * delta_true)[0, 1] > 0.85
+    assert abs(np.log(out["temperature"] / 1.7)) < 0.15
+    assert out["top4_overlap_after"] >= out["top4_overlap_before"]
+    w = rng.standard_normal((e, 8)).astype(np.float32)
+    b = rng.standard_normal(e).astype(np.float32)
+    wc, bc = apply_router_correction(w, b, out["delta_bias"], out["temperature"])
+    # corrected logits from folded params match (student+delta)/T on a sample row
+    sample = rng.standard_normal(8).astype(np.float32)
+    folded = wc @ sample + bc
+    manual = student[0] * 0 + (w @ sample + b + out["delta_bias"]) / out["temperature"]
+    assert np.allclose(folded, manual, atol=1e-5)
+
+
+def test_pq_train_torch_if_available():
+    torch = __import__("pytest").importorskip("torch")
+    del torch
+    from pintoss.pq_train import train_pq_tensor
+    from pintoss.subbit import quantize_matrix
+
+    rng = np.random.default_rng(1)
+    w = (rng.standard_normal((64, 128)) * 0.05).astype(np.float32)
+    x = rng.standard_normal((512, 128)).astype(np.float32)
+    q = quantize_matrix(w, sub_dim=16)
+    codes, cb, scales, info = train_pq_tensor(
+        w, q.codes, q.codebook.astype(np.float32), q.rowscale, x, steps=20, lr=3e-3, device="cpu"
+    )
+    assert codes.shape == q.codes.shape
+    assert np.isfinite(cb).all() and np.isfinite(scales).all()
+    assert info["final_loss"] >= 0
+
+
 def test_exporter_qat_importance(tmp_path):
     import importlib.util
     from pathlib import Path

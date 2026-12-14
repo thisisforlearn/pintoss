@@ -234,9 +234,9 @@ impl<'m> Engine<'m> {
         let kv_dim = kv_heads * head_dim;
         for layer in 0..cfg.n_layer as usize {
             // --- attention ---
-            let inw = self.f32_tensor(&format!("layers.{layer}.input_layernorm.weight"))?.to_vec();
+            let inw: &[f32] = self.f32_tensor(&format!("layers.{layer}.input_layernorm.weight"))?;
             let mut xn = x.clone();
-            rmsnorm(&mut xn, &inw, cfg.norm_eps);
+            rmsnorm(&mut xn, inw, cfg.norm_eps);
             let mut q = vec![0.0f32; q_dim];
             let mut k = vec![0.0f32; kv_dim];
             let mut v = vec![0.0f32; kv_dim];
@@ -266,35 +266,61 @@ impl<'m> Engine<'m> {
             }
             self.cache.push(layer, &k, &v);
 
-            let sinks = self.f32_tensor(&format!("layers.{layer}.self_attn.sinks"))?.to_vec();
+            let sinks: &[f32] = self.f32_tensor(&format!("layers.{layer}.self_attn.sinks"))?;
             let mut attn_out = vec![0.0f32; q_dim];
-            for h in 0..heads {
-                let kvh = h / group;
-                let qh = &q[h * head_dim..(h + 1) * head_dim];
-                let mut scores: Vec<f32> = Vec::new();
+            // Grouped by KV head: each K/V slot is decoded ONCE and reused for
+            // all `group` Q heads (8x less KV traffic than per-head loops).
+            // Online softmax per head with the learned sink in the denominator:
+            // acc/den where den excludes the sink term exp(sink-m) added at end.
+            let attn_scale = (head_dim as f32).sqrt().recip();
+            let mut kb = vec![0.0f32; head_dim];
+            let mut vb = vec![0.0f32; head_dim];
+            for kvh in 0..kv_heads {
+                let mut ms: Vec<f32> = sinks[kvh * group..(kvh + 1) * group].to_vec();
+                let mut dens = vec![0.0f32; group];
+                let mut accs: Vec<Vec<f32>> = vec![vec![0.0f32; head_dim]; group];
+                let mut probs = vec![0.0f32; group];
                 self.cache.for_each_slot(layer, |slot| {
-                    let mut s = 0.0f32;
-                    for d in 0..head_dim {
-                        s += qh[d] * self.cache.decode(slot, 0, kvh, d);
+                    self.cache.decode_values(slot, 0, kvh, &mut kb);
+                    for g in 0..group {
+                        let qh = &q[(kvh * group + g) * head_dim..(kvh * group + g + 1) * head_dim];
+                        let mut s = 0.0f32;
+                        for d in 0..head_dim {
+                            s += qh[d] * kb[d];
+                        }
+                        s *= attn_scale;
+                        if s > ms[g] {
+                            let rescale = (ms[g] - s).exp();
+                            for v in accs[g].iter_mut() {
+                                *v *= rescale;
+                            }
+                            dens[g] *= rescale;
+                            ms[g] = s;
+                        }
+                        let p = (s - ms[g]).exp();
+                        probs[g] = p;
+                        dens[g] += p;
                     }
-                    scores.push(s * (head_dim as f32).sqrt().recip());
+                    self.cache.decode_values(slot, 1, kvh, &mut vb);
+                    for g in 0..group {
+                        if probs[g] == 0.0 {
+                            continue;
+                        }
+                        let p = probs[g];
+                        for d in 0..head_dim {
+                            accs[g][d] += p * vb[d];
+                        }
+                    }
                 });
-                let sink = sinks[h];
-                let m = scores.iter().cloned().fold(sink, f32::max);
-                let denom = (sink - m).exp() + scores.iter().map(|s| (s - m).exp()).sum::<f32>();
-                let mut acc = vec![0.0f32; head_dim];
-                let mut idx = 0usize;
-                self.cache.for_each_slot(layer, |slot| {
-                    let p = (scores[idx] - m).exp() / denom;
-                    idx += 1;
-                    if p == 0.0 {
-                        return;
+                for g in 0..group {
+                    let h = kvh * group + g;
+                    let denom = dens[g] + (sinks[h] - ms[g]).exp();
+                    if denom > 0.0 {
+                        for d in 0..head_dim {
+                            attn_out[h * head_dim + d] = accs[g][d] / denom;
+                        }
                     }
-                    for d in 0..head_dim {
-                        acc[d] += p * self.cache.decode(slot, 1, kvh, d);
-                    }
-                });
-                attn_out[h * head_dim..(h + 1) * head_dim].copy_from_slice(&acc);
+                }
             }
             let mut o = vec![0.0f32; hidden];
             self.matvec_bias(
@@ -308,11 +334,10 @@ impl<'m> Engine<'m> {
             }
 
             // --- MoE ---
-            let postw = self
-                .f32_tensor(&format!("layers.{layer}.post_attention_layernorm.weight"))?
-                .to_vec();
+            let postw: &[f32] = self
+                .f32_tensor(&format!("layers.{layer}.post_attention_layernorm.weight"))?;
             let mut xn2 = x.clone();
-            rmsnorm(&mut xn2, &postw, cfg.norm_eps);
+            rmsnorm(&mut xn2, postw, cfg.norm_eps);
             let n_exp = cfg.n_expert as usize;
             let mut router_logits = vec![0.0f32; n_exp];
             self.matvec_bias(
@@ -368,8 +393,8 @@ impl<'m> Engine<'m> {
             }
         }
 
-        let finalw = self.f32_tensor("norm.weight")?.to_vec();
-        rmsnorm(&mut x, &finalw, cfg.norm_eps);
+        let finalw: &[f32] = self.f32_tensor("norm.weight")?;
+        rmsnorm(&mut x, finalw, cfg.norm_eps);
         let mut logits = vec![0.0f32; cfg.vocab as usize];
         self.matvec("lm_head", &x, &mut logits)?;
         self.pos += 1;

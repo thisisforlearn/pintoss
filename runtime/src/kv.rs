@@ -268,6 +268,49 @@ impl KvCache {
         }
     }
 
+    /// Decode a full head vector [head_dim] in one pass: the block scale is
+    /// loaded once per 32-dim block (vs once per element in decode()).
+    pub fn decode_values(&self, slot: &[u8], which: usize, head: usize, out: &mut [f32]) {
+        debug_assert_eq!(out.len(), self.head_dim);
+        let bb = block_bytes(self.quant);
+        let bph = self.head_dim / 32;
+        let bps = self.kv_heads * bph;
+        let base = which * bps * bb + head * bph * bb;
+        match self.quant {
+            KvQuant::Fp16 => {
+                for half in 0..bph {
+                    let blk = &slot[base + half * bb..base + (half + 1) * bb];
+                    for i in 0..32 {
+                        out[half * 32 + i] =
+                            f16_to_f32(u16::from_le_bytes(blk[i * 2..i * 2 + 2].try_into().unwrap()));
+                    }
+                }
+            }
+            KvQuant::Q8 => {
+                for half in 0..bph {
+                    let blk = &slot[base + half * bb..base + (half + 1) * bb];
+                    let s = f16_to_f32(u16::from_le_bytes(blk[0..2].try_into().unwrap()));
+                    for i in 0..32 {
+                        out[half * 32 + i] = blk[2 + i] as i8 as f32 * s;
+                    }
+                }
+            }
+            KvQuant::Q4 => {
+                for half in 0..bph {
+                    let blk = &slot[base + half * bb..base + (half + 1) * bb];
+                    let s = f16_to_f32(u16::from_le_bytes(blk[0..2].try_into().unwrap()));
+                    for i in 0..16 {
+                        let byte = blk[2 + i];
+                        let lo = ((byte & 0x0f) as i32 ^ 8) - 8;
+                        let hi = (((byte >> 4) & 0x0f) as i32 ^ 8) - 8;
+                        out[half * 32 + 2 * i] = lo as f32 * s;
+                        out[half * 32 + 2 * i + 1] = hi as f32 * s;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn decode(&self, slot: &[u8], which: usize, head: usize, dim: usize) -> f32 {
         decode_block(
             slot,

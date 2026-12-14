@@ -97,9 +97,96 @@ pub fn pq_matvec_scalar(
     }
 }
 
-/// Dispatch: AVX2 on x86_64, NEON on aarch64, scalar everywhere else.
-/// All paths implement identical math (fp32 accumulation order may differ
-/// within a subvector; documented tolerance in tests).
+#[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)] // variants are arch-gated at construction sites
+enum KernelKind {
+    Avx2,
+    Neon,
+    ScalarF32,
+}
+
+fn select_kind(sub_dim: usize) -> KernelKind {
+    let _ = sub_dim; // used only on aarch64 below
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return KernelKind::Avx2;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if sub_dim <= 32 && std::arch::is_aarch64_feature_detected!("neon") {
+            return KernelKind::Neon;
+        }
+    }
+    KernelKind::ScalarF32
+}
+
+fn pq_rows_scalar_f32(
+    codes: &[u8],
+    codebook_f32: &[f32],
+    rowscale_f16: &[u16],
+    x: &[f32],
+    out: &mut [f32],
+    sub_dim: usize,
+) {
+    let rows = out.len();
+    let n_sub = x.len() / sub_dim;
+    for r in 0..rows {
+        let mut acc = 0.0f32;
+        let row_codes = &codes[r * n_sub..(r + 1) * n_sub];
+        for (j, &code) in row_codes.iter().enumerate() {
+            let cb = &codebook_f32[code as usize * sub_dim..(code as usize + 1) * sub_dim];
+            let seg = &x[j * sub_dim..(j + 1) * sub_dim];
+            let mut dot = 0.0f32;
+            for k in 0..sub_dim {
+                dot += cb[k] * seg[k];
+            }
+            acc += dot;
+        }
+        out[r] = acc * f16_to_f32(rowscale_f16[r]);
+    }
+}
+
+fn pq_rows(
+    kind: KernelKind,
+    codes: &[u8],
+    codebook_f32: &[f32],
+    rowscale_f16: &[u16],
+    x: &[f32],
+    out: &mut [f32],
+    sub_dim: usize,
+) {
+    match kind {
+        #[cfg(target_arch = "x86_64")]
+        KernelKind::Avx2 => unsafe {
+            crate::kernels_x86::pq_matvec_avx2_f32(codes, codebook_f32, rowscale_f16, x, out, sub_dim)
+        },
+        #[cfg(target_arch = "aarch64")]
+        KernelKind::Neon => unsafe {
+            crate::kernels_arm::pq_matvec_neon_f32(codes, codebook_f32, rowscale_f16, x, out, sub_dim)
+        },
+        _ => pq_rows_scalar_f32(codes, codebook_f32, rowscale_f16, x, out, sub_dim),
+    }
+}
+
+static PARALLEL_GUARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn thread_budget(rows: usize, macs: usize) -> usize {
+    if let Ok(v) = std::env::var("PQ_THREADS") {
+        if let Ok(n) = v.parse::<usize>() {
+            return n.clamp(1, 16);
+        }
+    }
+    let par = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let cap = if cfg!(target_os = "android") { 4 } else { 8 };
+    par.min(cap).min((rows / 512).max(1)).min((macs / (1 << 20)).max(1))
+}
+
+/// PQ matvec with the codebook preconverted f16->f32 ONCE per call (256*d
+/// conversions instead of rows*n_sub*d), SIMD kernel selection, and
+/// row-parallel threading for large matrices. Accumulation order differs
+/// from the scalar reference only by fp32 reassociation (tolerance-tested).
 pub fn pq_matvec(
     codes: &[u8],
     codebook_f16: &[u16],
@@ -108,30 +195,38 @@ pub fn pq_matvec(
     out: &mut [f32],
     sub_dim: usize,
 ) {
-    #[cfg(target_arch = "x86_64")]
+    let cb_f32: Vec<f32> = codebook_f16.iter().map(|&h| f16_to_f32(h)).collect();
+    let kind = select_kind(sub_dim);
+    let rows = out.len();
+    let macs = rows.saturating_mul(x.len());
+    let threads = if rows >= 1024 && macs >= (1 << 21) {
+        thread_budget(rows, macs)
+    } else {
+        1
+    };
+    if threads < 2 {
+        return pq_rows(kind, codes, &cb_f32, rowscale_f16, x, out, sub_dim);
+    }
+    // anti-nesting: only the outermost parallel call spawns workers
+    if PARALLEL_GUARD
+        .compare_exchange(0, 1, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+        .is_err()
     {
-        if std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-            && std::is_x86_feature_detected!("f16c")
+        return pq_rows(kind, codes, &cb_f32, rowscale_f16, x, out, sub_dim);
+    }
+    let n_sub = x.len() / sub_dim;
+    let chunk_rows = ((rows + threads - 1) / threads).next_multiple_of(16).max(16);
+    let cb_ref: &[f32] = &cb_f32;
+    std::thread::scope(|scope| {
+        for ((c, o), sc) in codes
+            .chunks(chunk_rows * n_sub)
+            .zip(out.chunks_mut(chunk_rows))
+            .zip(rowscale_f16.chunks(chunk_rows))
         {
-            unsafe {
-                return crate::kernels_x86::pq_matvec_avx2(
-                    codes, codebook_f16, rowscale_f16, x, out, sub_dim,
-                );
-            }
+            scope.spawn(move || pq_rows(kind, c, cb_ref, sc, x, o, sub_dim));
         }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if sub_dim <= 32 && std::arch::is_aarch64_feature_detected!("neon") {
-            unsafe {
-                return crate::kernels_arm::pq_matvec_neon(
-                    codes, codebook_f16, rowscale_f16, x, out, sub_dim,
-                );
-            }
-        }
-    }
-    pq_matvec_scalar(codes, codebook_f16, rowscale_f16, x, out, sub_dim)
+    });
+    PARALLEL_GUARD.store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(test)]

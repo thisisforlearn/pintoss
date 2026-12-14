@@ -127,7 +127,7 @@ def quantize_matrix_feedback(
     future columns via the Cholesky factor of H^-1 (lazy 128-column blocks).
     Operates in row-normalized space (rowscale folded back at the end).
     """
-    from pintoss.subbit import _assign, _kmeans_weighted, validate_importance as _vi
+    from pintoss.subbit import _kmeans_weighted, validate_importance as _vi
 
     w = np.asarray(matrix, dtype=np.float32)
     if w.ndim != 2:
@@ -150,6 +150,10 @@ def quantize_matrix_feedback(
     centroids = _kmeans_weighted(
         subvectors[sample_idx], seg_w[sample_idx], 256, n_iter=n_iter, seed=seed
     )
+    # snap centroids to stored fp16 precision BEFORE assignment, so feedback
+    # errors match what dequantization will actually store
+    centroids = centroids.astype(np.float16).astype(np.float64)
+    lazy_block = max(sub_dim, (lazy_block // sub_dim) * sub_dim)
 
     # U = chol(inv(H + damp*I))^T  (upper triangular), with damping escalation
     damp = damp_frac * max(float(np.mean(np.diag(g))), 1e-12)
@@ -170,30 +174,67 @@ def quantize_matrix_feedback(
         s = slice(j * sub_dim, (j + 1) * sub_dim)
         inv_diag_blocks.append(np.linalg.inv(U[s, s]).astype(np.float32))
 
-    codes = np.empty((out_f, n_sub), dtype=np.uint8)
-    work = wn.copy()
-    c64 = centroids.astype(np.float32)
-    for block_start in range(0, in_f, lazy_block):
-        block_end = min(block_start + lazy_block, in_f)
-        err_block = np.zeros((out_f, block_end - block_start), dtype=np.float32)
-        for local_start in range(block_start, block_end, sub_dim):
-            s = slice(local_start, local_start + sub_dim)
-            a = work[:, s]
-            idx = _assign(a, c64)
-            codes[:, local_start // sub_dim] = idx
-            e = a - c64[idx]
-            err_block[:, local_start - block_start : local_start - block_start + sub_dim] = (
-                e @ inv_diag_blocks[local_start // sub_dim]
-            )
-            # immediate intra-block compensation to later subvectors in this block
-            fut = slice(local_start + sub_dim, block_end)
-            if fut.start < block_end:
-                work[:, fut] -= (
-                    err_block[:, local_start - block_start : local_start - block_start + sub_dim]
-                    @ U32[s, fut]
+    from pintoss.subbit import _assign_weighted
+
+    def _feedback_pass(centroids_f64):
+        """One left-to-right pass; also records compensated (pre-assignment)
+        subvectors from a row subsample for codebook retraining."""
+        codes = np.empty((out_f, n_sub), dtype=np.uint8)
+        work = wn.copy()
+        c32 = centroids_f64.astype(np.float32)
+        row_step = max(1, out_f // 512)
+        comp_chunks: list[np.ndarray] = []
+        comp_weights: list[np.ndarray] = []
+        for block_start in range(0, in_f, lazy_block):
+            block_end = min(block_start + lazy_block, in_f)
+            err_block = np.zeros((out_f, block_end - block_start), dtype=np.float32)
+            for local_start in range(block_start, block_end, sub_dim):
+                s = slice(local_start, local_start + sub_dim)
+                a = work[:, s]
+                seg_w_rows = np.tile(diag_imp[s], (out_f, 1))
+                idx = _assign_weighted(a, seg_w_rows, centroids_f64)
+                codes[:, local_start // sub_dim] = idx
+                comp_chunks.append(a[::row_step].copy())
+                comp_weights.append(np.tile(diag_imp[s], (a[::row_step].shape[0], 1)))
+                e = a - c32[idx]
+                err_block[:, local_start - block_start : local_start - block_start + sub_dim] = (
+                    e @ inv_diag_blocks[local_start // sub_dim]
                 )
-        if block_end < in_f:
-            work[:, block_end:] -= err_block @ U32[block_start:block_end, block_end:]
+                fut = slice(local_start + sub_dim, block_end)
+                if fut.start < block_end:
+                    work[:, fut] -= (
+                        err_block[
+                            :, local_start - block_start : local_start - block_start + sub_dim
+                        ]
+                        @ U32[s, fut]
+                    )
+            if block_end < in_f:
+                work[:, block_end:] -= err_block @ U32[block_start:block_end, block_end:]
+        comp = (
+            np.concatenate(comp_chunks) if comp_chunks else np.empty((0, sub_dim), dtype=np.float32)
+        )
+        comp_w = (
+            np.concatenate(comp_weights)
+            if comp_weights
+            else np.empty((0, sub_dim), dtype=np.float64)
+        )
+        return codes, comp, comp_w
+
+    # Pass 1 trains codes on uncompensated-trained centroids; retrain the
+    # codebook on the COMPENSATED targets actually seen during feedback
+    # (GPTVQ lesson: plain weights and compensated weights differ in tails),
+    # then pass 2 re-quantizes from the original weights with the new book.
+    _codes1, comp, comp_w = _feedback_pass(centroids)
+    if len(comp) >= 256:
+        sample_idx2 = np.linspace(0, len(comp) - 1, num=min(len(comp), 8192)).astype(int)
+        centroids2 = _kmeans_weighted(
+            comp[sample_idx2], comp_w[sample_idx2], 256, n_iter=n_iter, seed=seed + 1
+        )
+        centroids2 = centroids2.astype(np.float16).astype(np.float64)
+        codes, _comp2, _w2 = _feedback_pass(centroids2)
+        centroids = centroids2
+    else:
+        codes = _codes1
     return QuantizedTensor(
         codes=codes,
         codebook=centroids.astype(np.float16),
@@ -239,3 +280,113 @@ def quantize_tensor_qat(
             sub_dim=q.sub_dim,
         )
     return q
+
+
+def _topk_loads(logits: np.ndarray, k: int) -> np.ndarray:
+    """Fraction of tokens routing to each expert (stable argsort, ties -> low index)."""
+    n, e = logits.shape
+    idx = np.argsort(-logits, axis=1, kind="stable")[:, :k]
+    counts = np.bincount(idx.ravel(), minlength=e).astype(np.float64)
+    return counts / max(n, 1)
+
+
+def fit_router_correction(
+    teacher_logits: np.ndarray,
+    student_logits: np.ndarray,
+    *,
+    topk: int = 4,
+    max_iter: int = 100,
+) -> dict:
+    """Fit per-layer router bias correction + temperature (IPF + KL grid).
+
+    Damped iterative proportional fitting matches student top-k loads to
+    teacher loads; temperature is then fit by minimizing KL over matched
+    supports. Returns dict with delta_bias, temperature, and load-TV /
+    overlap before-after metrics. Pure numpy, deterministic.
+    """
+    t = np.asarray(teacher_logits, dtype=np.float64)
+    s = np.asarray(student_logits, dtype=np.float64)
+    if t.shape != s.shape or t.ndim != 2 or t.shape[0] == 0:
+        raise ValueError(f"logits must be identical non-empty [N,E], got {t.shape} vs {s.shape}")
+    if not (np.isfinite(t).all() and np.isfinite(s).all()):
+        raise ValueError("logits contain NaN/Inf")
+    n, n_exp = t.shape
+    if not (1 <= topk <= n_exp):
+        raise ValueError(f"topk must be in 1..{n_exp}")
+    target = _topk_loads(t, topk)
+    sd = float(np.std(s)) or 1.0
+    alpha = 0.5 / n
+
+    def tv(delta):
+        loads = _topk_loads(s + delta[None, :], topk)
+        return 0.5 * float(np.abs(loads - target).sum()), loads
+
+    delta = np.zeros(n_exp)
+    best_tv, best_delta = tv(delta)
+    cur_tv, loads = best_tv, _topk_loads(s, topk)
+    for it in range(max_iter):
+        step = np.clip(0.5 * np.log((target + alpha) / (loads + alpha)), -sd, sd)
+        delta = np.clip(delta + step, -10 * sd, 10 * sd)
+        delta -= delta.mean()
+        cur_tv, loads = tv(delta)
+        if cur_tv < best_tv:
+            best_tv, best_delta = cur_tv, delta.copy()
+        if cur_tv < 1e-3:
+            break
+        del it
+    delta = best_delta
+    corrected = s + delta[None, :]
+    # temperature: minimize mean KL(teacher || student/T) over union supports
+    sharp_t = np.argsort(-t, axis=1, kind="stable")[:, :topk]
+    sharp_s = np.argsort(-corrected, axis=1, kind="stable")[:, :topk]
+
+    def kl_for_temp(temp: float) -> float:
+        total = 0.0
+        cnt = 0
+        for i in range(n):
+            sup = np.union1d(sharp_t[i], sharp_s[i])
+            pt = np.exp(t[i, sup] - t[i, sup].max())
+            pt /= pt.sum()
+            ps = np.exp((corrected[i, sup] - corrected[i, sup].max()) / temp)
+            ps /= ps.sum()
+            total += float((pt * (np.log(pt + 1e-300) - np.log(ps + 1e-300))).sum())
+            cnt += 1
+        return total / max(cnt, 1)
+
+    grid = np.exp(np.linspace(np.log(0.2), np.log(5.0), 25))
+    vals = [kl_for_temp(float(x)) for x in grid]
+    best_i = int(np.argmin(vals))
+    temperature = float(grid[best_i])
+    if best_i in (0, len(grid) - 1) and abs(vals[best_i] - kl_for_temp(1.0)) < 1e-12:
+        temperature = 1.0
+
+    def overlap(a_logits, b_logits):
+        ta = np.argsort(-a_logits, axis=1, kind="stable")[:, :topk]
+        tb = np.argsort(-b_logits, axis=1, kind="stable")[:, :topk]
+        return float(np.mean([len(set(ta[i]) & set(tb[i])) / topk for i in range(n)]))
+
+    return {
+        "delta_bias": delta.astype(np.float32),
+        "temperature": float(temperature),
+        "load_tv_before": float(tv(np.zeros(n_exp))[0]),
+        "load_tv_after": float(best_tv),
+        "top4_overlap_before": overlap(t, s),
+        "top4_overlap_after": overlap(t, corrected),
+        "kl_before": float(kl_for_temp(1.0)),
+        "kl_after": float(vals[best_i]),
+        "iterations": max_iter,
+    }
+
+
+def apply_router_correction(
+    weight: np.ndarray, bias: np.ndarray, delta_bias: np.ndarray, temperature: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fold (delta, T) into router weight/bias: W/T, (b+delta)/T."""
+    if not (temperature > 0 and np.isfinite(temperature)):
+        raise ValueError(f"temperature must be positive finite, got {temperature}")
+    w = np.asarray(weight, dtype=np.float32)
+    b = np.asarray(bias, dtype=np.float32)
+    d = np.asarray(delta_bias, dtype=np.float32)
+    if b.shape != d.shape:
+        raise ValueError(f"bias/delta shape mismatch: {b.shape} vs {d.shape}")
+    return (w / temperature).astype(np.float32), ((b + d) / temperature).astype(np.float32)

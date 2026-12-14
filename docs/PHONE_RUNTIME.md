@@ -36,7 +36,7 @@ Budget check (anytime): `python -m pintoss budget --weights-gb 2.3` → weights 
 ## The runtime (`runtime/`)
 
 - **Zero-dependency Rust** (std + memmap2 only) — identical source builds on Termux (native `aarch64-linux-android`), Windows (`x86_64-pc-windows-gnu`, no Visual Studio), and Linux. mmap'd model file: untouched experts cost ~0 RAM (evictable page cache, Android-LMK friendly) instead of a 2–3 GB anonymous allocation.
-- **Kernels:** PQ matvec with runtime dispatch — AVX2+FMA+F16C (x86_64, measured ~5.5× scalar here), NEON deferred-reduction on aarch64 (stable-rustc path; fp16 NEON intrinsics are unstable upstream, documented in code), scalar reference everywhere. Scalar↔SIMD agreement is unit-tested.
+- **Kernels:** PQ matvec with runtime dispatch — the fp16 codebook is preconverted to fp32 **once per matvec** (8k conversions instead of millions; also drops the F16C requirement on AVX2), deferred-reduction FMA lanes, and row-threaded execution for large matrices (lm_head/experts, capped on Android). Cache-resident microbench here: ~5–7.4 GMAC/s dispatch vs ~0.8 scalar. NEON path is the stable-rustc variant (fp16 NEON intrinsics are unstable upstream). Scalar↔SIMD agreement is unit-tested. Attention decodes each K/V slot **once per KV head** (online softmax, block-wise q4/q8 decode) instead of 8× per Q-head at 32k context.
 - **Forward pass:** exact GPT-OSS semantics — pre-norm RMSNorm, biased Q/K/V/O, YaRN RoPE (split-half, θ=150000, all 64 dims, Q/K only), GQA 64/8, per-head learned attention sinks in the softmax denominator, top-4-before-softmax routing, clamped SwiGLU (`gate≤7`, `up∈[-7,7]`, α=1.702). Verified against HF `modeling_gpt_oss.py` formulas; tiny-model forward test runs in CI (`cargo test`).
 - **Tokenizer:** TOK1 section embedded in the .pint file (vocab + merge pair table + specials + unicode class ranges from the exporter). Hand scanner approximates o200k_base pre-tokenization (documented deviations: contraction/whitespace edge cases); BPE merge via lazy heap over a linked list.
 - **Chat:** Harmony prompt construction, token-id channel parser (analysis hidden, final streamed), EOS `<|return|>` stop, greedy/sampling (temp/top-p/top-k/min-p, SplitMix64 RNG — no extra crates).
@@ -89,4 +89,6 @@ Two exporters exist: `pint_export.py` reads **float** HF safetensors, and `pint_
 | Vulkan (Iris Xe laptop phase-2; phone via native app only) | Assessed: NEON-first; Termux Vulkan is unsupported/fragile upstream |
 | GGUF → .pint exporter on Kaggle (`export_pint_phone` stage) | **Implemented + synthetic-MXFP4 tested**; real 20B run pending Kaggle |
 | Activation capture for QAT (`scripts/capture_importance.py`, dual-GPU) | Implemented (untested on real GPU model); down_proj importance uniform-fallback in v1 |
-| GPTQ-feedback PQ quantizer (`qat.quantize_matrix_feedback`) | Implemented + tested on small matrices |
+| GPTQ-feedback PQ quantizer (`qat.quantize_matrix_feedback`) | Implemented + tested on small matrices (weighted assignment, fp16-snapped centroids, compensated retrain pass) |
+| Router recalibration (`qat.fit_router_correction`, IPF bias + KL temperature) | Implemented + synthetic-recovery tested; needs student-logit capture to deploy |
+| Torch PQ trainer (`pq_train.train_pq_tensor`, best-snapshot rollback) | Implemented + CPU-tested; Kaggle GPU loop is phase 2 |
