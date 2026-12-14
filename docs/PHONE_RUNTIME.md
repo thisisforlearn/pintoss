@@ -1,0 +1,77 @@
+# pintoss phone runtime — the actual goal
+
+**Run GPT-OSS-20B chat on an 8 GB Android phone (Termux), Windows 11, and Linux, with a 32k context window, fast and usable.** Author: Vaibhav.
+
+The stock GGUF path cannot do this: the smallest plausibly-usable GGUF rung (IQ2-mix) is ~7 GB of weights alone — it does not fit an 8 GB phone alongside Android + KV cache. llama.cpp is also not the tool we ship for the phone. So pintoss has **its own runtime** (`runtime/`, Rust, std-only + `memmap2`) and its own checkpoint format (`.pint`). GGUF/llama.cpp remains the laptop fallback and the quality-gate vehicle on Kaggle.
+
+Official places: GitHub (canonical) https://github.com/thisisforlearn/pintoss · GitLab https://gitlab.com/neko-meow/pintoss · HF https://huggingface.co/neko-i-am-a-cat/pintoss · nekomeowpurr@proton.me (priority), nekosite@proton.me (backup).
+
+## Why 0.8 BPW / PQ is the enabler
+
+GPT-OSS-20B is 20.9B params but only 3.6B active per token (top-4 of 32 experts). Product-vector quantization stores each weight matrix as uint8 codebook indices — the model becomes a ~1.2–2.3 GB file instead of 7–13 GB, and decode reads only the active experts' codes per token. Measured-size profiles (exporter `--embed-mode`):
+
+| Profile | Experts | Attention | Embed+LM head | File size | Whole-model BPW |
+|---|---|---|---|---:|---:|
+| `phone` (default) | PQ d32/d16 (~0.35 BPW) | PQ d16 | Q8 | **~2.3 GB** | ~0.89 |
+| `phone-fast` | PQ d32/d16 | PQ d16 | PQ d32 | **~1.2 GB** | ~0.46 |
+| `quality` | PQ d32/d16 | Q8 | Q8 | ~2.9 GB | ~1.1 |
+
+All profiles fit an 8 GB phone with 32k context (below). `phone-fast` reads ~0.19 GB/token of weights (bandwidth upper bound >80 tok/s at 15 GB/s); `phone` reads ~0.73 GB/token (upper bound ~20–34 tok/s). Real speed is compute-bound below those ceilings — expect roughly **3–15 tok/s on a modern 8 GB phone** (NEON fp32 path; to be measured with `pintoss-runtime bench` on-device, never claimed from theory). Prefill of a full 32k prompt is ~410 TFLOP of math — tens of seconds to minutes on a phone; short prompts are instant, long-doc ingestion is the slow path (grouped-GEMM prefill is phase 2).
+
+## 32k context on 8 GB: the KV math that makes it possible
+
+GPT-OSS alternates sliding-window layers (window = **128 tokens**) with full-attention layers (12 + 12). KV only grows on the 12 full layers:
+
+| KV quant | Bytes/token/layer | Peak at ctx 32768 (12 SWA×128 + 12 full×32768) |
+|---|---:|---:|
+| fp16 | 2048 | 771 MiB |
+| q8_0 | 1088 | 410 MiB |
+| q4_0 | 576 | 217 MiB |
+
+Budget check (anytime): `python -m pintoss budget --weights-gb 2.3` → weights 2.3 GiB + q4 KV 0.21 GiB + workspace/OS ≈ **5.5 GiB of 8 GiB — fits**. The runtime never allocates 32k KV upfront: sliding layers are a 128-slot ring; full layers grow in 1024-token blocks. At the cap it returns ContextFull instead of corrupting state; chat drops oldest turns.
+
+## The runtime (`runtime/`)
+
+- **Zero-dependency Rust** (std + memmap2 only) — identical source builds on Termux (native `aarch64-linux-android`), Windows (`x86_64-pc-windows-gnu`, no Visual Studio), and Linux. mmap'd model file: untouched experts cost ~0 RAM (evictable page cache, Android-LMK friendly) instead of a 2–3 GB anonymous allocation.
+- **Kernels:** PQ matvec with runtime dispatch — AVX2+FMA+F16C (x86_64, measured ~5.5× scalar here), NEON deferred-reduction on aarch64 (stable-rustc path; fp16 NEON intrinsics are unstable upstream, documented in code), scalar reference everywhere. Scalar↔SIMD agreement is unit-tested.
+- **Forward pass:** exact GPT-OSS semantics — pre-norm RMSNorm, biased Q/K/V/O, YaRN RoPE (split-half, θ=150000, all 64 dims, Q/K only), GQA 64/8, per-head learned attention sinks in the softmax denominator, top-4-before-softmax routing, clamped SwiGLU (`gate≤7`, `up∈[-7,7]`, α=1.702). Verified against HF `modeling_gpt_oss.py` formulas; tiny-model forward test runs in CI (`cargo test`).
+- **Tokenizer:** TOK1 section embedded in the .pint file (vocab + merge pair table + specials + unicode class ranges from the exporter). Hand scanner approximates o200k_base pre-tokenization (documented deviations: contraction/whitespace edge cases); BPE merge via lazy heap over a linked list.
+- **Chat:** Harmony prompt construction, token-id channel parser (analysis hidden, final streamed), EOS `<|return|>` stop, greedy/sampling (temp/top-p/top-k/min-p, SplitMix64 RNG — no extra crates).
+
+## Build & run
+
+Android Termux (native build on the phone — do NOT cross-compile glibc binaries for Termux):
+
+```bash
+pkg install -y rust clang pkg-config
+export CARGO_BUILD_JOBS=2        # 8GB/LMK thermal reality; 3-4 if cool
+termux-wake-lock
+git clone https://github.com/thisisforlearn/pintoss.git && cd pintoss/runtime
+cargo build --release
+./target/release/pintoss-runtime chat --model ../model.pint --ctx 32768 --kv q4
+./target/release/pintoss-runtime bench --model ../model.pint --gen 200 --prefill 512
+```
+
+Leave Termux's battery optimization OFF (App info → Battery → Unrestricted) or Android will kill long generations.
+
+Windows 11 / Linux: see `scripts/build_runtime_windows.ps1` / `scripts/build_runtime_linux.sh` — same `cargo build --release`, binary in `runtime/target/release/`.
+
+## Producing a .pint
+
+```bash
+python -m pintoss export-pint <float-safetensors-dir> model.pint --embed-mode q8
+```
+
+The exporter (`src/pintoss/pint_export.py`) reads **float** HF safetensors, applies the PQ/Q8 assignments above, embeds TOK1 + a manifest (per-tensor measured BPW + reconstruction stats), and fails loudly on packed MXFP4 tensors. **Phase-2 gap (honest):** consuming the stock packed-MXFP4 GGUF directly on Kaggle (gguf-py + MXFP4 block dequantization using `pintoss.subbit.dequantize_mxfp4_blocks`) is designed but not yet wired — until it lands, float-source conversion must happen on a machine with enough disk/RAM. The Kaggle GGUF ladder + ≤10% gate remains the quality vehicle; .pint quality is currently evidenced by reconstruction stats, with a runtime perplexity mode as phase 2.
+
+## Status
+
+| Piece | State |
+|---|---|
+| Rust kernels (scalar/AVX2/NEON), KV cache, forward, tokenizer, sampler, CLI (info/bench/chat) | **Implemented + tested** (`cargo test`, incl. cross-language tiny fixture) |
+| Python exporter (float safetensors → .pint) + budget tool | **Implemented + tested** |
+| NEON compile for `aarch64-linux-android` | **Verified** (`cargo check --target aarch64-linux-android`) |
+| On-device tok/s + thermal numbers | **Not yet measured** (no phone in this environment) — use `bench` |
+| Grouped-GEMM prefill (phase 2) | Designed (docs in repo history/research), decode path correct today |
+| Vulkan (Iris Xe laptop phase-2; phone via native app only) | Assessed: NEON-first; Termux Vulkan is unsupported/fragile upstream |
+| GGUF-peak → .pint exporter on Kaggle | Phase 2 (design + dequant primitive ready) |

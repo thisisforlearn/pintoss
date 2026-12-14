@@ -1,0 +1,19 @@
+pintoss weights — NOTICE
+
+These weights are a quantized redistribution of openai/gpt-oss-20b by OpenAI,
+licensed under the Apache License, Version 2.0 (see LICENSE-APACHE-2.0 in
+this directory).
+
+Modifications: requantization of the MXFP4 weights to GGUF (and, in the
+experimental track, to a custom product-vector-quantized format), changing
+only storage precision/layout/tokenizer metadata. No fine-tuning or training
+was performed by pintoss.
+
+This is an unofficial community redistribution. It is not affiliated with or
+endorsed by OpenAI. "gpt-oss" refers solely to provenance. See also OpenAI's
+USAGE_POLICY for the base model.
+
+Copyright © OpenAI and gpt-oss contributors (base model, Apache-2.0).
+
+pintoss code (not these weights) is Copyright © 2026 Vaibhav, licensed under
+the GNU General Public License v3.0-only (GPL-3.0-only; see ../LICENSE).

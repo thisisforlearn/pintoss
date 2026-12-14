@@ -1,0 +1,19 @@
+[package]
+name = "pintoss-runtime"
+version = "0.1.0"
+edition = "2021"
+authors = ["Vaibhav"]
+description = "pintoss custom inference runtime for GPT-OSS-20B: Android Termux / Windows / Linux, 8GB-phones, 32k context"
+license = "GPL-3.0-only"
+
+[dependencies]
+memmap2 = "0.9"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+opt-level = 1

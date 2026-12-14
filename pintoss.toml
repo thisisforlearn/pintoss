@@ -1,0 +1,35 @@
+# pintoss configuration — Kaggle defaults.
+# Secrets are NEVER in this file: HF_TOKEN comes from Kaggle Secrets only.
+# Env overrides: PINTOSS_<FIELD> (e.g. PINTOSS_HF_REPO_ID, PINTOSS_WORKDIR).
+
+[pintoss]
+# Public from the start (project owner decision). Hourly checkpoints land here.
+hf_repo_id = "neko-i-am-a-cat/pintoss"
+hf_public = true
+
+source_model = "openai/gpt-oss-20b"
+# Fast path: direct MXFP4 GGUF (~12 GB). No 40 GB BF16 conversion on Kaggle.
+source_gguf_repo = "ggml-org/gpt-oss-20b-GGUF"
+source_gguf_file = "gpt-oss-20b-MXFP4.gguf"
+source_mode = "gguf"
+
+# Kaggle: /kaggle/working is capped (~20 GB output) and is NOT scratch.
+# kaggle/run.sh overrides this to /tmp/pintoss-work on Kaggle.
+workdir = "work"
+
+# Ladder order: experimental sub-1-bit first (hourly checkpoints), then GGUF
+# rungs. The GGUF rung that ships is the smallest one passing the <=10% gate.
+recipes = ["pintoss-subbit-08", "pintoss-iq1-mix", "pintoss-iq2-mix", "pintoss-q2-mix", "pintoss-q4-mix"]
+run_subbit = true
+subbit_source_dir = ""
+
+max_ppl_ratio = 1.10
+max_qa_relative_drop = 0.10
+max_hallucinations = 2
+
+checkpoint_interval_s = 3600
+llama_cpp_repo = "https://github.com/ggml-org/llama.cpp"
+llama_cpp_ref = "master"
+n_threads = 4
+imatrix_ctx = 2048
+dry_run = false

@@ -1,0 +1,40 @@
+# secrets — never commit (Kaggle Secrets / local env only)
+.env
+.env.*
+!.env.example
+*secret*
+kaggle.json
+*.pem
+*.key
+id_rsa*
+credentials*
+
+# python
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# work products (large; live on Kaggle / HF, not in git)
+work/
+target/
+runtime/target/
+*.pint
+!tests/fixtures/tiny.pint
+tools/
+*.gguf
+*.imatrix
+*.safetensors
+*.npz
+ckpt/
+final/
+state.json
+calibration.txt
+Browser-images/
+
+# misc
+.DS_Store
+.venv/

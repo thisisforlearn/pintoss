@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pintoss"
+version = "0.1.0"
+description = "Quantize GPT-OSS-20B toward 0.80 bits-per-weight (mixed precision, gated at <=10% quality drop) on Kaggle free GPU; run the result on a laptop with llama.cpp."
+readme = "README.md"
+license = { text = "GPL-3.0-only" }
+authors = [{ name = "Vaibhav" }]
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+kaggle = [
+    "huggingface_hub>=0.24",
+    "safetensors>=0.4",
+]
+test = [
+    "pytest>=8",
+]
+dev = [
+    "pytest>=8",
+    "ruff>=0.5",
+    "pyright>=1.1",
+]
+
+[project.scripts]
+pintoss = "pintoss.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
