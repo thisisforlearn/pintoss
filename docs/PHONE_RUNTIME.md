@@ -14,7 +14,10 @@ GPT-OSS-20B is 20.9B params but only 3.6B active per token (top-4 of 32 experts)
 |---|---|---|---|---:|---:|
 | `phone` (default) | PQ d32/d16 (~0.35 BPW) | PQ d16 | Q8 | **~2.3 GB** | ~0.89 |
 | `phone-fast` | PQ d32/d16 | PQ d16 | PQ d32 | **~1.2 GB** | ~0.46 |
+| `phone-fast-v2` (reallocated) | gate_up+down PQ d16 | PQ d16 | PQ d8 | **~1.4 GB** | ~0.55 |
 | `quality` | PQ d32/d16 | Q8 | Q8 | ~2.9 GB | ~1.1 |
+
+phone-fast-v2 spends the 1.2→1.5 GB headroom where sensitivity analysis says it pays: up-projection/d16 everywhere in experts and d8 embeddings+lm_head, instead of d32 there. Produced on Kaggle by the `export_pint_phone` stage from the MXFP4 GGUF (`pintoss.pint_export_gguf`, streaming per-expert dequantization) with optional QAT importance/Gram feedback.
 
 All profiles fit an 8 GB phone with 32k context (below). `phone-fast` reads ~0.19 GB/token of weights (bandwidth upper bound >80 tok/s at 15 GB/s); `phone` reads ~0.73 GB/token (upper bound ~20–34 tok/s). Real speed is compute-bound below those ceilings — expect roughly **3–15 tok/s on a modern 8 GB phone** (NEON fp32 path; to be measured with `pintoss-runtime bench` on-device, never claimed from theory). Prefill of a full 32k prompt is ~410 TFLOP of math — tens of seconds to minutes on a phone; short prompts are instant, long-doc ingestion is the slow path (grouped-GEMM prefill is phase 2).
 
@@ -72,7 +75,7 @@ Plain PQ (k-means on weights alone) ignores which input channels the model actua
 python -m pintoss export-pint <float-safetensors-dir> model.pint --embed-mode q8
 ```
 
-The exporter (`src/pintoss/pint_export.py`) reads **float** HF safetensors, applies the PQ/Q8 assignments above, embeds TOK1 + a manifest (per-tensor measured BPW + reconstruction stats), and fails loudly on packed MXFP4 tensors. **Phase-2 gap (honest):** consuming the stock packed-MXFP4 GGUF directly on Kaggle (gguf-py + MXFP4 block dequantization using `pintoss.subbit.dequantize_mxfp4_blocks`) is designed but not yet wired — until it lands, float-source conversion must happen on a machine with enough disk/RAM. The Kaggle GGUF ladder + ≤10% gate remains the quality vehicle; .pint quality is currently evidenced by reconstruction stats, with a runtime perplexity mode as phase 2.
+Two exporters exist: `pint_export.py` reads **float** HF safetensors, and `pint_export_gguf.py` streams the stock **MXFP4 GGUF** (gguf-py, per-expert MXFP4 dequantization, atomic whole-file write) — the Kaggle path. Both embed TOK1 + a manifest (per-tensor measured BPW + reconstruction stats) and fail loudly on malformed/missing pieces. The Kaggle GGUF ladder + ≤10% gate remains the quality vehicle for GGUF; `.pint` quality is evidenced by reconstruction stats plus the Rust `ppl` subcommand on held-out text.
 
 ## Status
 
@@ -84,4 +87,6 @@ The exporter (`src/pintoss/pint_export.py`) reads **float** HF safetensors, appl
 | On-device tok/s + thermal numbers | **Not yet measured** (no phone in this environment) — use `bench` |
 | Grouped-GEMM prefill (phase 2) | Designed (docs in repo history/research), decode path correct today |
 | Vulkan (Iris Xe laptop phase-2; phone via native app only) | Assessed: NEON-first; Termux Vulkan is unsupported/fragile upstream |
-| GGUF-peak → .pint exporter on Kaggle | Phase 2 (design + dequant primitive ready) |
+| GGUF → .pint exporter on Kaggle (`export_pint_phone` stage) | **Implemented + synthetic-MXFP4 tested**; real 20B run pending Kaggle |
+| Activation capture for QAT (`scripts/capture_importance.py`, dual-GPU) | Implemented (untested on real GPU model); down_proj importance uniform-fallback in v1 |
+| GPTQ-feedback PQ quantizer (`qat.quantize_matrix_feedback`) | Implemented + tested on small matrices |

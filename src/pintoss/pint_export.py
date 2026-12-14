@@ -362,8 +362,8 @@ def convert_tensors(
     if config is None:
         raise ValueError("convert_tensors requires config (shape validation is not optional)")
     _validate_config_shapes(tensors, config)
-    if embed_mode not in ("q8", "pq32"):
-        raise ValueError(f"embed_mode must be q8|pq32, got {embed_mode!r}")
+    if embed_mode not in ("q8", "pq32", "pq16", "pq8"):
+        raise ValueError(f"embed_mode must be q8|pq32|pq16|pq8, got {embed_mode!r}")
     if attn_mode not in ("pq16", "q8"):
         raise ValueError(f"attn_mode must be pq16|q8, got {attn_mode!r}")
 
@@ -391,10 +391,16 @@ def convert_tensors(
             out.append(_q8_tensor(pint_name, m))
         elif use_qat:
             out.append(
-                _pq_tensor(pint_name, m, 32, input_importance=imp_for(hf_name), qat_iters=qat_iters)
+                _pq_tensor(
+                    pint_name,
+                    m,
+                    int(embed_mode[2:]),
+                    input_importance=imp_for(hf_name),
+                    qat_iters=qat_iters,
+                )
             )
         else:
-            out.append(_pq_tensor(pint_name, m, 32))
+            out.append(_pq_tensor(pint_name, m, int(embed_mode[2:])))
 
     embed_like("model.embed_tokens.weight", "embed_tokens")
     embed_like("lm_head.weight", "lm_head", use_qat=True)
@@ -653,7 +659,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Export float safetensors dir to .pint")
     ap.add_argument("source_dir")
     ap.add_argument("out_path")
-    ap.add_argument("--embed-mode", default="q8", choices=["q8", "pq32"])
+    ap.add_argument("--embed-mode", default="q8", choices=["q8", "pq32", "pq16", "pq8"])
     ap.add_argument("--attn-mode", default="pq16", choices=["pq16", "q8"])
     ap.add_argument("--qat-importance", default=None)
     ap.add_argument("--qat-iters", type=int, default=8)

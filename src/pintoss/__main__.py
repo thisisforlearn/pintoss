@@ -249,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_exp.add_argument("source_dir")
     p_exp.add_argument("out_path")
-    p_exp.add_argument("--embed-mode", default="q8", choices=["q8", "pq32"])
+    p_exp.add_argument("--embed-mode", default="q8", choices=["q8", "pq32", "pq16", "pq8"])
     p_exp.add_argument("--attn-mode", default="pq16", choices=["pq16", "q8"])
     p_exp.add_argument(
         "--qat-importance", default=None, help=".npz of per-tensor activation importance (HF names)"

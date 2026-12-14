@@ -10,6 +10,7 @@ id_rsa*
 credentials*
 
 # python
+.localdeps/
 __pycache__/
 *.pyc
 .pytest_cache/

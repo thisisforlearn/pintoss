@@ -109,6 +109,100 @@ def refine_row_scales_diag(
     )
 
 
+def quantize_matrix_feedback(
+    matrix: np.ndarray,
+    gram: np.ndarray,
+    sub_dim: int,
+    *,
+    n_iter: int = 8,
+    damp_frac: float = 0.01,
+    seed: int = 0,
+    lazy_block: int = 128,
+) -> QuantizedTensor:
+    """GPTQ/GPTVQ-style error-feedback PQ under a full Hessian Gram.
+
+    Single shared codebook per tensor (format constraint): centroids are
+    trained once with diagonal-weighted k-means, then subvectors are assigned
+    left-to-right; each subvector's quantization error is compensated into
+    future columns via the Cholesky factor of H^-1 (lazy 128-column blocks).
+    Operates in row-normalized space (rowscale folded back at the end).
+    """
+    from pintoss.subbit import _assign, _kmeans_weighted, validate_importance as _vi
+
+    w = np.asarray(matrix, dtype=np.float32)
+    if w.ndim != 2:
+        raise ValueError(f"expected 2-D matrix, got {w.shape}")
+    out_f, in_f = w.shape
+    if in_f % sub_dim != 0:
+        raise ValueError(f"in_features {in_f} not divisible by sub_dim {sub_dim}")
+    g = np.asarray(gram, dtype=np.float64)
+    if g.shape != (in_f, in_f):
+        raise ValueError(f"gram must be [{in_f},{in_f}], got {g.shape}")
+    if not np.isfinite(g).all():
+        raise ValueError("gram contains NaN/Inf")
+    rowscale = (np.sqrt(np.mean(w.astype(np.float64) ** 2, axis=1)) + 1e-8).astype(np.float32)
+    wn = (w / rowscale[:, None]).astype(np.float32)
+    n_sub = in_f // sub_dim
+    diag_imp = _vi(np.maximum(np.diag(g), 0.0), in_f)
+    subvectors = wn.reshape(out_f, n_sub, sub_dim).reshape(-1, sub_dim)
+    seg_w = np.tile(diag_imp.reshape(n_sub, sub_dim), (out_f, 1))
+    sample_idx = np.linspace(0, len(subvectors) - 1, num=min(len(subvectors), 8192)).astype(int)
+    centroids = _kmeans_weighted(
+        subvectors[sample_idx], seg_w[sample_idx], 256, n_iter=n_iter, seed=seed
+    )
+
+    # U = chol(inv(H + damp*I))^T  (upper triangular), with damping escalation
+    damp = damp_frac * max(float(np.mean(np.diag(g))), 1e-12)
+    U = None
+    for _try in range(5):
+        try:
+            inv_h = np.linalg.inv(g + damp * np.eye(in_f))
+            inv_h = (inv_h + inv_h.T) / 2
+            U = np.linalg.cholesky(inv_h).T
+            break
+        except np.linalg.LinAlgError:
+            damp *= 10.0
+    if U is None:
+        raise ValueError("Hessian factorization failed after damping escalation")
+    U32 = U.astype(np.float32)
+    inv_diag_blocks = []
+    for j in range(n_sub):
+        s = slice(j * sub_dim, (j + 1) * sub_dim)
+        inv_diag_blocks.append(np.linalg.inv(U[s, s]).astype(np.float32))
+
+    codes = np.empty((out_f, n_sub), dtype=np.uint8)
+    work = wn.copy()
+    c64 = centroids.astype(np.float32)
+    for block_start in range(0, in_f, lazy_block):
+        block_end = min(block_start + lazy_block, in_f)
+        err_block = np.zeros((out_f, block_end - block_start), dtype=np.float32)
+        for local_start in range(block_start, block_end, sub_dim):
+            s = slice(local_start, local_start + sub_dim)
+            a = work[:, s]
+            idx = _assign(a, c64)
+            codes[:, local_start // sub_dim] = idx
+            e = a - c64[idx]
+            err_block[:, local_start - block_start : local_start - block_start + sub_dim] = (
+                e @ inv_diag_blocks[local_start // sub_dim]
+            )
+            # immediate intra-block compensation to later subvectors in this block
+            fut = slice(local_start + sub_dim, block_end)
+            if fut.start < block_end:
+                work[:, fut] -= (
+                    err_block[:, local_start - block_start : local_start - block_start + sub_dim]
+                    @ U32[s, fut]
+                )
+        if block_end < in_f:
+            work[:, block_end:] -= err_block @ U32[block_start:block_end, block_end:]
+    return QuantizedTensor(
+        codes=codes,
+        codebook=centroids.astype(np.float16),
+        rowscale=rowscale.astype(np.float32),
+        shape=w.shape,
+        sub_dim=sub_dim,
+    )
+
+
 def quantize_tensor_qat(
     array: np.ndarray,
     sub_dim: int,

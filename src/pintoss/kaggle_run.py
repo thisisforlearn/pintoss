@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import subprocess
 import threading
 import time
@@ -53,6 +54,7 @@ STAGES = [
     "baseline_eval",
     "quantize_ladder",
     "subbit_track",
+    "export_pint_phone",
     "finalize",
 ]
 
@@ -180,6 +182,16 @@ def resume_verified(
             return (wd / "imatrix.gguf").is_file()
         if stage_name == "qat_refine":
             return (wd / "qat-importance.npz").is_file()
+        if stage_name == "export_pint_phone":
+            f = wd / "model.pint"
+            if not f.is_file():
+                return False
+            trec = state.tensors.get("model.pint")
+            return (
+                isinstance(trec, dict)
+                and bool(trec.get("sha256"))
+                and sha256_file(f) == trec["sha256"]
+            )
         if stage_name == "baseline_eval":
             return (wd / "baseline-metrics.json").is_file()
         if stage_name == "quantize_ladder":
@@ -278,6 +290,8 @@ def plan_stages(cfg: PintossConfig) -> list[str]:
         stages.remove("subbit_track")
     if not cfg.run_qat:
         stages.remove("qat_refine")
+    if not cfg.export_pint_phone:
+        stages.remove("export_pint_phone")
     return stages
 
 
@@ -914,6 +928,121 @@ def run_pipeline(
                 state.fail_stage("subbit_track", f"experimental track error (non-fatal): {exc}")
                 summary["subbit"] = {"status": "failed_non_fatal", "error": str(exc)}
                 print(f"[pintoss] subbit track non-fatal failure: {exc}", flush=True)
+            state.save(state_path)
+            uploader.upload_state(state, state_path)
+
+        # ---- export phone .pint (before finalize deletes the GGUF source) --
+        if cfg.export_pint_phone and not state.is_done("export_pint_phone"):
+            state.start_stage("export_pint_phone")
+            try:
+                free_now = free_gb(workdir)
+                if free_now < 16:
+                    raise RuntimeError(
+                        f"only {free_now:.1f} GiB free; phone export needs ~16 GiB (source GGUF retained)"
+                    )
+                cap_imp: dict | None = qat_importance_data
+                cap_grams: dict | None = None
+                if cfg.run_qat and cap_imp is None:
+                    cap_dir = workdir / "capture"
+                    if not (cap_dir / "importance.npz").is_file():
+                        try:
+                            text_args: list[str] = []
+                            for cf in ("calibration_raw.txt", "calibration_harmony.txt"):
+                                if (calib_dir / cf).is_file():
+                                    text_args += ["--text-file", str(calib_dir / cf)]
+                            run_checked(
+                                runner,
+                                [
+                                    sys.executable,
+                                    str(root / "scripts" / "capture_importance.py"),
+                                    "--out-dir",
+                                    str(cap_dir),
+                                    *text_args,
+                                ],
+                                label="capture activation importance (both GPUs)",
+                            )
+                        except Exception as cap_exc:
+                            print(
+                                f"[pintoss] capture failed ({cap_exc}); exporting plain PQ",
+                                flush=True,
+                            )
+                    if (cap_dir / "importance.npz").is_file():
+                        with np.load(cap_dir / "importance.npz", allow_pickle=False) as d:
+                            cap_imp = {k: np.asarray(d[k], dtype=np.float32) for k in d.files}
+                    if (cap_dir / "grams.npz").is_file():
+                        with np.load(cap_dir / "grams.npz", allow_pickle=False) as d:
+                            raw_grams = {k: np.asarray(d[k], dtype=np.float32) for k in d.files}
+                        cap_grams = {}
+                        for layer_i in range(24):  # gpt-oss-20b layer count (source model)
+                            for stage_name, targets in [
+                                ("qkv_in", ["q_proj", "k_proj", "v_proj"]),
+                                ("o_in", ["o_proj"]),
+                                ("gu_in", []),
+                            ]:
+                                gkey = f"L{layer_i}.{stage_name}"
+                                if gkey not in raw_grams:
+                                    continue
+                                if targets:
+                                    for proj in targets:
+                                        cap_grams[
+                                            f"model.layers.{layer_i}.self_attn.{proj}.weight"
+                                        ] = raw_grams[gkey]
+                                else:
+                                    cap_grams[
+                                        f"model.layers.{layer_i}.mlp.experts.gate_up_proj"
+                                    ] = raw_grams[gkey]
+                # config/tokenizer side files (small, public)
+                cfgdir = workdir / "modelcfg"
+                cfgdir.mkdir(parents=True, exist_ok=True)
+                try:
+                    from huggingface_hub import hf_hub_download
+
+                    for fn in ("config.json", "tokenizer.json"):
+                        hf_hub_download(
+                            repo_id=cfg.source_model, filename=fn, local_dir=str(cfgdir)
+                        )
+                except Exception as dl_exc:
+                    raise RuntimeError(
+                        f"could not fetch config/tokenizer from {cfg.source_model}: {dl_exc}"
+                    ) from dl_exc
+                from pintoss.pint_export_gguf import export_pint_gguf
+
+                pint_manifest = export_pint_gguf(
+                    source_gguf,
+                    workdir / "model.pint",
+                    config_dir=cfgdir,
+                    profile=cfg.pint_profile,
+                    qat_importance=cap_imp,
+                    qat_grams=cap_grams,
+                    qat_iters=cfg.qat_iters,
+                )
+                state.mark_tensor_done(
+                    "model.pint",
+                    sha256=sha256_file(workdir / "model.pint"),
+                    n_bytes=(workdir / "model.pint").stat().st_size,
+                    bpw=pint_manifest.get("whole_model_bpw_measured"),
+                )
+                uploader.upload_file(
+                    workdir / "model.pint", "ckpt/pint-phone/model.pint", state=state
+                )
+                (workdir / "pint-manifest.json").write_text(
+                    json.dumps(pint_manifest, indent=2, default=str), encoding="utf-8"
+                )
+                uploader.upload_file(
+                    workdir / "pint-manifest.json",
+                    "ckpt/pint-phone/pint-manifest.json",
+                    state=state,
+                )
+                state.finish_stage("export_pint_phone", cfg.pint_profile)
+                summary["pint_phone"] = {
+                    "profile": cfg.pint_profile,
+                    "bytes": (workdir / "model.pint").stat().st_size,
+                    "bpw": pint_manifest.get("whole_model_bpw_measured"),
+                }
+            except Exception as exc:
+                state.fail_stage("export_pint_phone", f"non-fatal: {exc}")
+                summary["pint_phone"] = {"status": "failed_non_fatal", "error": str(exc)}
+                print(f"[pintoss] export_pint_phone non-fatal failure: {exc}", flush=True)
             state.save(state_path)
             uploader.upload_state(state, state_path)
 

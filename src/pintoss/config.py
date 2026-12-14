@@ -45,6 +45,10 @@ class PintossConfig:
     run_qat: bool = False
     qat_importance_file: str = ""
     qat_iters: int = 8
+    # Export the ~1.2-1.5GB phone .pint from the MXFP4 GGUF source (stage
+    # runs before finalize deletes the source; failure is non-fatal).
+    export_pint_phone: bool = False
+    pint_profile: str = "phone-fast-v2"
     # Optional dir of FLOAT safetensors shards for the subbit track.
     subbit_source_dir: str = ""
     # Quality gate thresholds (actually consumed by kaggle_run -> evalgate).
@@ -92,6 +96,12 @@ class PintossConfig:
             raise ConfigError(f"qat_iters must be int >= 1, got {self.qat_iters!r}")
         if not isinstance(self.qat_importance_file, str):
             raise ConfigError("qat_importance_file must be str")
+        if not isinstance(self.export_pint_phone, bool):
+            raise ConfigError(f"export_pint_phone must be bool, got {self.export_pint_phone!r}")
+        if self.pint_profile not in ("phone-fast-v2", "phone-fast", "phone"):
+            raise ConfigError(
+                f"pint_profile must be phone-fast-v2|phone-fast|phone, got {self.pint_profile!r}"
+            )
         if isinstance(self.checkpoint_interval_s, bool) or not isinstance(
             self.checkpoint_interval_s, int
         ):

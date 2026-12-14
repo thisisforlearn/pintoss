@@ -26,6 +26,9 @@ run_subbit = true
 run_qat = false
 qat_importance_file = ""
 qat_iters = 8
+# Export ~1.4GB phone .pint (phone-fast-v2) from the GGUF source to HF.
+export_pint_phone = true
+pint_profile = "phone-fast-v2"
 subbit_source_dir = ""
 
 max_ppl_ratio = 1.10
